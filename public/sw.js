@@ -57,6 +57,7 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return;
+  if (url.pathname === '/cdmm-canvas.html' || url.pathname === '/design' || url.pathname.startsWith('/design/')) return;
 
   if (req.mode === 'navigate') {
     // Network first so a new build shows up at once; the cached shell when

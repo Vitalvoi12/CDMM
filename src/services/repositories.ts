@@ -25,6 +25,7 @@ const STORAGE_KEYS = {
   dayTasks: 'cdmm.dayTasks',
   dirty: 'cdmm.dirty',
   settingsDirty: 'cdmm.settingsDirty',
+  dirtyRevisions: 'cdmm.dirtyRevisions',
 } as const;
 
 function load<T>(key: string, fallback: T): T {
@@ -68,18 +69,21 @@ function save<T>(key: string, value: T): void {
  * Dirty set: ids changed since the last successful sync push.
  * Persisted so a reload never loses unsynced edits.
  */
-function loadDirty(): Set<string> {
-  return new Set(load<string[]>(STORAGE_KEYS.dirty, []));
+function loadDirty(): Map<string, string> {
+  const keys = load<string[]>(STORAGE_KEYS.dirty, []);
+  const revisions = load<Record<string, string>>(STORAGE_KEYS.dirtyRevisions, {});
+  return new Map(keys.map((key) => [key, revisions[key] ?? 'legacy']));
 }
 
-function persistDirty(set: Set<string>): void {
-  save(STORAGE_KEYS.dirty, [...set]);
+function persistDirty(entries: Map<string, string>): void {
+  save(STORAGE_KEYS.dirtyRevisions, Object.fromEntries(entries));
+  save(STORAGE_KEYS.dirty, [...entries.keys()]);
 }
 
 export function markDirty(entity: SyncEntity, key: string): void {
-  const d = loadDirty();
-  d.add(`${entity}:${key}`);
-  persistDirty(d);
+  const entries = loadDirty();
+  entries.set(`${entity}:${key}`, genId());
+  persistDirty(entries);
 }
 
 // ---- local-change bus ----
@@ -107,41 +111,35 @@ function emitRepoChange(): void {
   }
 }
 
-function unmarkDirty(entries: string[]): void {
-  if (entries.length === 0) return;
-  const d = loadDirty();
-  for (const e of entries) d.delete(e);
-  persistDirty(d);
-}
-
-export function takeDirtySnapshot(): {
-  subjects: string[]; events: string[]; todos: string[]; eventEdits: string[]; dayNotes: string[]; dayTasks: string[];
-} {
+export function takeDirtySnapshot() {
+  const revisions = loadDirty();
   const out = {
+    revisions,
     subjects: [] as string[], events: [] as string[], todos: [] as string[],
     eventEdits: [] as string[], dayNotes: [] as string[], dayTasks: [] as string[],
   };
-  for (const e of loadDirty()) {
-    const [entity, ...rest] = e.split(':');
-    const key = rest.join(':');
-    if (
-      entity === 'subjects' || entity === 'events' || entity === 'todos' ||
-      entity === 'eventEdits' || entity === 'dayNotes' || entity === 'dayTasks'
-    ) {
-      (out[entity] as string[]).push(key);
-    }
+  for (const entry of revisions.keys()) {
+    const separator = entry.indexOf(':');
+    const entity = entry.slice(0, separator) as SyncEntity;
+    const keys = out[entity];
+    if (Array.isArray(keys)) keys.push(entry.slice(separator + 1));
   }
   return out;
 }
 
-export function clearDirtySnapshot(keys: {
-  subjects: string[]; events: string[]; todos: string[]; eventEdits: string[]; dayNotes: string[]; dayTasks: string[];
-}): void {
-  const entries: string[] = [];
-  for (const entity of ['subjects', 'events', 'todos', 'eventEdits', 'dayNotes', 'dayTasks'] as const) {
-    for (const k of keys[entity]) entries.push(`${entity}:${k}`);
+type DirtySnapshot = ReturnType<typeof takeDirtySnapshot>;
+
+export function isDirtySnapshotCurrent(previous: DirtySnapshot, current: DirtySnapshot, entity: SyncEntity, key: string): boolean {
+  const entry = `${entity}:${key}`;
+  return current.revisions.get(entry) === previous.revisions.get(entry);
+}
+
+export function clearDirtySnapshot(snapshot: DirtySnapshot): void {
+  const current = loadDirty();
+  for (const [entry, revision] of snapshot.revisions) {
+    if (current.get(entry) === revision) current.delete(entry);
   }
-  unmarkDirty(entries);
+  persistDirty(current);
 }
 
 export function isSettingsDirty(): boolean {
@@ -473,7 +471,7 @@ class TodoRepository {
   }
 
   replaceAll(todos: TodoTask[]): void {
-    this.todos = todos;
+    this.todos = todos.map(cleanTodo);
     save(STORAGE_KEYS.todos, this.todos);
   }
 }
@@ -641,7 +639,8 @@ class EventRepository {
       save(STORAGE_KEYS.events, this.events);
       return true;
     }
-    if ((rec.updatedAt || 0) > (this.events[idx].updatedAt || 0)) {
+    if ((rec.updatedAt || 0) >= (this.events[idx].updatedAt || 0) &&
+        JSON.stringify(rec) !== JSON.stringify(this.events[idx])) {
       this.events[idx] = rec;
       save(STORAGE_KEYS.events, this.events);
       return true;
@@ -900,6 +899,13 @@ class DayNoteRepository {
     return false;
   }
 
+  removeLocal(id: string): boolean {
+    const notes = this.notes.filter((note) => note.id !== id);
+    if (notes.length === this.notes.length) return false;
+    this.replaceAll(notes);
+    return true;
+  }
+
   replaceAll(notes: DayNote[]): void {
     this.notes = notes;
     save(STORAGE_KEYS.dayNotes, this.notes);
@@ -933,6 +939,13 @@ class DayTaskRepository {
       return true;
     }
     return false;
+  }
+
+  removeLocal(id: string): boolean {
+    const lists = this.lists.filter((list) => list.id !== id);
+    if (lists.length === this.lists.length) return false;
+    this.replaceAll(lists);
+    return true;
   }
 
   replaceAll(lists: DayTaskList[]): void {
@@ -1033,7 +1046,7 @@ export function clearAllLocalData(): void {
   dayNoteRepo.replaceAll([]);
   dayTaskRepo.replaceAll([]);
   tombstoneRepo.replaceAll([]);
-  persistDirty(new Set());
+  persistDirty(new Map());
   save(STORAGE_KEYS.settingsDirty, false);
   // Keep the theme (it is a device preference) but drop the live session —
   // it belongs to the account we just signed out of.

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { applyChanges, getState } from "./db.mjs";
 import { focusCommand } from "./focus.mjs";
 import { normalizeSignals, setTodoDone, SIGNAL_KINDS, SIGNAL_MODES, SIGNAL_PATTERNS } from "./glance.mjs";
-import geminiVoices from './gemini-voices.json' with { type: 'json' };
+import simbaVoices from './simba-voices.json' with { type: 'json' };
 
 const todoActions = ['update_todo', 'complete_todo', 'delete_todo', 'plan_todo', 'reopen_todo'];
 const todoSelectors = ['title', 'targetIndex', 'targetEstimate', 'targetDate', 'targetDeadline', 'targetDescription', 'targetSubject'];
@@ -36,6 +36,7 @@ const actions = {
   list_todos: ['quadrant', 'scheduledDate', 'status', ...todoSelectors, 'at', 'deadlineAt'],
   plan_todo: [...todoSelectors, 'start', 'estMinutes'],
   list_schedule: ['date', 'time', 'timeMatch', 'title', 'subject'],
+  next_event: [],
   find_free_time: ['date', 'from', 'to', 'durationMinutes'],
   delete_event: ['title', 'date', 'time', 'scope'],
   create_event: ['title', 'start', 'end', 'subject', 'repeat', 'until', 'kind', 'focus', 'notifyBefore'],
@@ -62,7 +63,9 @@ const clarificationQuestions = {
 
 const optionalFields = ['focus', 'notifyBefore', 'status', 'subject', 'scheduledDate', 'dueDate', 'time', 'estMinutes', 'repeat', 'until', 'kind', 'scope'];
 const isOptional = (action, field) => optionalFields.includes(field) ||
-  (action === 'delete_event' && field === 'date') || ['update_todo', 'complete_todo', 'delete_todo', 'reopen_todo'].includes(action) || (action === 'plan_todo' && field !== 'start') ||
+  (action === 'create_event' && field === 'end') ||
+  (['delete_event', 'update_event', 'move_event', 'duplicate_event'].includes(action) && ['title', 'date'].includes(field)) ||
+  (['update_subject', 'rename_subject', 'delete_subject'].includes(action) && field === 'name') || ['update_todo', 'complete_todo', 'delete_todo', 'reopen_todo'].includes(action) || (action === 'plan_todo' && field !== 'start') ||
   action === 'list_todos' ||
   (action === 'find_free_time' && field !== 'date') ||
   (action === 'list_schedule' && ['title', 'timeMatch'].includes(field)) ||
@@ -93,12 +96,111 @@ export async function interpretAssistantCommand(body, {
   } catch {
     throw failure(400, 'Invalid time zone');
   }
+  const study = /^запланируй\s+([\p{L}][\p{L} -]{1,45}?)\s+на\s+(сегодня|завтра)[.!?]*$/iu.exec(text);
+  if (study) {
+    const date = new Date(localTime.slice(0, 10) + 'T00:00:00Z');
+    if (study[2].toLowerCase() === 'завтра') date.setUTCDate(date.getUTCDate() + 1);
+    const subject = study[1].trim().replace(/ику$/iu, 'ика');
+    return { action: 'create_event', args: { title: subject, start: date.toISOString().slice(0, 10) + 'T09:00' }, usage: null };
+  }
+  const voiceCommand = /^(?:поменяй|смени|установи|выбери|поставь)\s+голос(?:\s+помощника)?\s+(?:на\s+)?[«"]?([a-z0-9_]+|по умолчанию)[»"]?[.!]?$/iu.exec(text);
+  if (voiceCommand) {
+    const requested = voiceCommand[1].toLowerCase();
+    const voice = requested === 'по умолчанию' ? 'default' : requested;
+    return { action: 'set_voice', args: { voice }, usage: null };
+  }
   const previous = history.at(-1);
+  const dateAnswer = /^(?:на\s+)?(сегодня|завтра|послезавтра)[.!?]*$/iu.exec(text);
+  const untitledEvent = /^(?:поставь|создай|добавь|запланируй)\s+(?:[эи]вент|событие)\s+(?:на|в)\s+([01]?\d|2[0-3]):([0-5]\d)[.!?]*$/iu;
+  const initialClock = untitledEvent.exec(text);
+  const priorClock = previous?.action === 'clarify' && untitledEvent.exec(previous.text ?? '');
+  const pendingEvent = previous?.eventDetails ?? (priorClock && { clock: priorClock[1].padStart(2, '0') + ':' + priorClock[2] });
+  const clockAnswer = /^(?:на\s+|в\s+)?([01]?\d|2[0-3]):([0-5]\d)[.!?]*$/iu.exec(text);
+  const titleAnswer = pendingEvent && !pendingEvent.title && !/[?]$/u.test(text) &&
+    !/^(?:добавь|поставь|создай|запланируй|удали|убери|измени|поменяй|перенеси|покажи|открой|найди|начни|закончи|заверши|сколько|какой|какие|что|когда)(?:\s|$)/iu.test(text) &&
+    /[\p{L}\p{N}]/u.test(text);
+  if (initialClock || (pendingEvent && (clockAnswer || dateAnswer || titleAnswer))) {
+    const details = initialClock
+      ? { clock: initialClock[1].padStart(2, '0') + ':' + initialClock[2] }
+      : { ...pendingEvent };
+    if (!initialClock && clockAnswer) details.clock = clockAnswer[1].padStart(2, '0') + ':' + clockAnswer[2];
+    else if (!initialClock && dateAnswer) {
+      const date = new Date(localTime.slice(0, 10) + 'T00:00:00Z');
+      const offset = ['сегодня', 'завтра', 'послезавтра'].indexOf(dateAnswer[1].toLowerCase());
+      date.setUTCDate(date.getUTCDate() + offset);
+      details.date = date.toISOString().slice(0, 10);
+    } else if (!initialClock) {
+      details.title = text.replace(/[.!]+$/u, '').trim();
+    }
+    if (details.title && details.date) {
+      return { action: 'create_event', args: { title: details.title, start: details.date + 'T' + details.clock }, usage: null };
+    }
+    return {
+      action: 'clarify', args: { detail: details.title ? 'date' : 'title' }, usage: null, eventDetails: details,
+    };
+  }
+  const answeringDate = previous?.action === 'clarify' && previous.args?.detail === 'date' && dateAnswer;
+  const timedEvent = /^(?:поставь|создай|добавь|запланируй)\s+(?:[эи]вент|событие)\s+(.+?)\s+(?:на|в)\s+([01]?\d|2[0-3]):([0-5]\d)[.!?]*$/iu
+    .exec(answeringDate ? previous.text : text);
+  if (timedEvent) {
+    const [, title, hour, minute] = timedEvent;
+    // Keep explicit dates and compound scheduling requests with the full interpreter.
+    const explicitDate = /\d{4}-\d{2}-\d{2}|\d{1,2}\s+(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)|(?:^|\s)(?:понедельник|вторник|среду|четверг|пятницу|субботу|воскресенье)(?:\s|$)/iu.test(title);
+    if (!explicitDate && /^[\p{L}\p{N} «»"*-]+$/u.test(title) &&
+        !/(?:напомни|повтор|длитель|кажд|предмет|(?:^|\s)(?:сегодня|завтра|послезавтра|с|на|до|через|и)(?:\s|$))/iu.test(title)) {
+      if (!answeringDate) return { action: 'clarify', args: { detail: 'date' }, usage: null };
+      const date = new Date(localTime.slice(0, 10) + 'T00:00:00Z');
+      const offset = ['сегодня', 'завтра', 'послезавтра'].indexOf(dateAnswer[1].toLowerCase());
+      date.setUTCDate(date.getUTCDate() + offset);
+      return { action: 'create_event', args: {
+        title, start: date.toISOString().slice(0, 10) + 'T' + hour.padStart(2, '0') + ':' + minute,
+      }, usage: null };
+    }
+  }
+  const timeAnswer = /^(?:на\s+|в\s+)?(?:[01]?\d|2[0-3]):[0-5]\d[.!]?$/iu.test(text);
+  const answeringTime = previous?.action === 'clarify' && previous.args?.detail === 'time' && timeAnswer;
+  const commandText = answeringTime && previous.text
+    ? previous.text + '\nУточнённое время: ' + text
+    : answeringDate && previous.text ? previous.text + '\nУточнённая дата: ' + text : text;
+  const eventRequest = answeringTime ? previous.text : text;
+  const simpleEvent = /^(?:поставь|создай|добавь|запланируй)\s+(сегодня|завтра)\s+(?:[эи]вент|событие)\s+(.+?)(?:\s+(?:на|в)\s+([01]?\d|2[0-3]):([0-5]\d))?[.!]?$/iu.exec(eventRequest);
+  if (simpleEvent) {
+    const [, day, title, hour, minute] = simpleEvent;
+    const clock = answeringTime ? text.match(/\d{1,2}:\d{2}/u)[0] : hour && hour + ':' + minute;
+    // Leave requests with extra scheduling instructions to the full interpreter.
+    if (clock && /^[\p{L}\p{N} «»"*-]+$/u.test(title) &&
+        !/(?:напомни|повтор|длитель|кажд|предмет|(?:^|\s)(?:с|на|до|через|и)\s)/iu.test(title)) {
+      const date = new Date(localTime.slice(0, 10) + 'T00:00:00Z');
+      if (day.toLowerCase() === 'завтра') date.setUTCDate(date.getUTCDate() + 1);
+      return { action: 'create_event', args: { title, start: date.toISOString().slice(0, 10) + 'T' + clock.padStart(5, '0') }, usage: null };
+    }
+  }
+  if (previous?.recordChoices) {
+    const choice = normalizeName(text.replace(/[.!?]+$/, '')).replace(/^(?:номер\s+|№\s*)/u, '');
+    const ordinals = ['первый', 'второй', 'третий', 'четвёртый', 'пятый'].map(normalizeName);
+    const index = /^[1-5]$/.test(choice) ? Number(choice) - 1 : ordinals.indexOf(choice);
+    const options = previous.recordChoices;
+    const matches = options.filter(({ name }) => normalizeName(name) === choice);
+    const selected = index >= 0 ? options[index] : matches.length === 1 ? matches[0] : undefined;
+    if (selected) return { action: 'choose_record', args: { selection: selected.selection }, usage: null };
+    if (index >= 0 || matches.length > 1) return { action: 'repeat_choices', args: {}, usage: null };
+  }
+  if (previous?.choosingSubject) {
+    const answer = text.replace(/[.!?]+$/, '').trim();
+    const ordinals = ['первый', 'второй', 'третий'];
+    const choice = normalizeName(answer).replace(/^(?:номер\s+|№\s*)/u, '');
+    const index = /^[1-3]$/.test(choice) ? Number(choice) - 1 : ordinals.indexOf(choice);
+    const options = previous.shownSubjects;
+    const selected = index >= 0 ? options[index] : options.find((name) => normalizeName(name) === normalizeName(answer));
+    if (selected) return { action: 'focus_start', args: { subject: selected }, usage: null };
+  }
   if (previous?.choosingTodo && todoActions.includes(previous.action)) {
     const choice = /^(?:номер\s+|№\s*)?([1-9]\d*|первую|вторую|третью|четвёртую|четвертую|пятую)[.!?]?$/iu.exec(text);
-    if (choice) {
+    const named = previous.shownTodos.map(({ title }, index) => ({ title, index }))
+      .filter(({ title }) => normalizeName(title) === normalizeName(text.replace(/[.!?]+$/, '')));
+    if (choice || named.length === 1) {
       const ordinals = ['первую', 'вторую', 'третью', 'четвертую', 'пятую'];
-      const word = choice[1].toLowerCase().replace('ё', 'е');
+      const word = choice ? normalizeName(choice[1]) : String(named[0].index + 1);
       return { action: previous.action, args: {
         ...Object.fromEntries(Object.entries(previous.args).filter(([field]) => !todoSelectors.includes(field))),
         targetIndex: /^\d/.test(word) ? word : String(ordinals.indexOf(word) + 1),
@@ -112,6 +214,19 @@ export async function interpretAssistantCommand(body, {
       const start = localTime.slice(0, 10) + 'T' + plan[2].padStart(2, '0') + ':' + plan[3];
       return { action: 'plan_todo', args: { targetIndex: String(targetIndex), start }, usage: null };
     }
+  }
+  const nextEventQuestion = /^(?:како[ей]|когда)\s+(?:у меня\s+)?(?:будет\s+)?(?:следующ\p{L}*\s+(?:событи\p{L}*|[эи]вент\p{L}*)|(?:событи\p{L}*|[эи]вент\p{L}*)\s+(?:у меня\s+)?следующ\p{L}*)(?:\s+(?:у меня|по расписанию|в календаре))*[.!?]*$/iu;
+  if (nextEventQuestion.test(text)) return { action: 'next_event', args: {}, usage: null };
+  const focusStart = /^(?:запусти|начни|стартуй)\s+(?:фокус[-\s])?сессию(?:\s*[:—–]\s*|\s+)(?!по\s|на\s)(\S.*?)\s*[.!?]*$/iu.exec(text);
+  if (focusStart) {
+    const subject = focusStart[1].trim().replace(/^[«"“]|[»"”]$/gu, '').trim();
+    if (subject) return { action: 'focus_start', args: { subject }, usage: null };
+  }
+  const unnamedDeletion = /^(?:удали|убери)\s+(задачу|таску|событие|эвент|ивент|предмет)[.!?]*$/iu.exec(text);
+  if (unnamedDeletion) {
+    const target = normalizeName(unnamedDeletion[1]);
+    const entity = target === 'предмет' ? 'subject' : ['задачу', 'таску'].includes(target) ? 'todo' : 'event';
+    return { action: 'delete_' + entity, args: {}, usage: null, useRecent: false };
   }
   if (!key) throw failure(503, 'OpenRouter is not configured');
 
@@ -140,18 +255,19 @@ export async function interpretAssistantCommand(body, {
       headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
       signal: AbortSignal.timeout(15_000),
       body: JSON.stringify({
-        model: 'deepseek/deepseek-v4-flash',
+        model: 'qwen/qwen3.7-flash',
         reasoning: { enabled: false },
         max_tokens: 512,
-        provider: { require_parameters: true, max_price: { prompt: 0.12, completion: 0.50 } },
+        provider: { only: ['alibaba'], require_parameters: true, max_price: { prompt: 0.03, completion: 0.13 } },
         messages: [
           { role: 'system', content: [
-            'You are the Russian-speaking CDMM assistant. Understand questions, requests and follow-ups. Return exactly one tool call.',
-            'For small talk, general tips or how to use CDMM, use answer with a short natural Russian message. Never guess personal data, claim a change, or claim external actions in answer. Use the corresponding tool for personal data and changes.',
+            'You are the Russian-speaking CDMM assistant. Understand questions, requests and follow-ups. Use exactly one tool call for CDMM data, app actions or clarifications.',
+            'For small talk, general tips or how to use CDMM, reply with a short natural Russian message. Never guess personal data, claim a change, or claim external actions in answer. Use the corresponding tool for personal data and changes.',
+            'For the next scheduled event, including «какое у меня событие следующее по расписанию» or «что у меня дальше по расписанию», use next_event. It looks for the earliest upcoming start across dates. Use list_schedule with timeMatch active only when the user asks what is happening at the stated time or right now.',
             '«Какой эвент в 11:00?» uses list_schedule with time 11:00, date today by default and timeMatch start. «Что идёт сейчас?» uses list_schedule with the current local date and time and timeMatch active. Use active for events in progress, start for appointments starting at a stated time. For a named event include title. Never drop the time or title to read the entire day.',
             'Use find_free_time for free slots or checking availability within a day. from and to are local HH:mm (default 09:00 to 21:00), durationMinutes is minimum minutes (default 30). For «свободен ли я с 11 до 12 завтра?» use from 11:00, to 12:00 and durationMinutes 60.',
             'For a specific task use list_todos with the same selectors as task edits. A task on the calendar at a specific time uses at (local date-time), a task due at that time uses deadlineAt, and a deadline on a day uses targetDeadline. A planned day without a time uses scheduledDate. For «задача на 11» without a day use today. For «задача с оценкой час» use targetEstimate 60. Use reopen_todo to undo completion.',
-            'Use focus_status to answer whether a focus timer is running and how long. Use set_voice with an exact Gemini voice name or default. Use set_signal for phone or watch, signal reminder, start, end, todo or pattern, and value off, vibrate, sound, both or a vibration pattern short, long, double, triple.',
+            'Use focus_status to answer whether a focus timer is running and how long. Use set_voice with an exact Simba voice ID (' + simbaVoices.join(', ') + ') or default. Use set_signal for phone or watch, signal reminder, start, end, todo or pattern, and value off, vibrate, sound, both or a vibration pattern short, long, double, triple.',
             'After showing TODOs, requests like «удали первое», «убери вторую из списка», or «удали ту, где оценка час» are delete_todo. Never list again unless asked to list.',
             'For update_todo, complete_todo and delete_todo, targetIndex is the 1-based number in the latest shownTodos. Use title, targetEstimate (existing minutes), targetDate (existing scheduled day), targetDeadline (existing due day or local date-time), targetDescription (existing note text) and targetSubject to disambiguate. Combine selectors when supplied.',
             'When the latest command has choosingTodo and the user chooses one of its shownTodos, continue that action with the previous requested changes. Use only the new selection as the target, clearing all previous target selectors.',
@@ -170,12 +286,13 @@ export async function interpretAssistantCommand(body, {
             'Example «поставь туду сделать ДЗ по информатике на сегодня, длительность 2 часа» is create_todo with title сделать ДЗ, subject информатика, scheduledDate equal to the YYYY-MM-DD part of localTime, estMinutes 120.',
             '«Удали предмет» always uses delete_subject, not create_subject or delete_event. «Переименуй предмет» and capitalization changes use rename_subject. Preserve the rest of the requested casing after the initial capital.',
             'Use clarify only when information is missing, a request is unsupported, or it combines independent actions.',
+            'For create_event a title and start suffice. If the user specifies a duration, calculate end from start plus that duration and send end as YYYY-MM-DDTHH:mm. The durationMinutes field is only for update_event. Omit end when no end or duration is requested. «Поставь завтра эвент Тренировка на 14:00» means create_event titled Тренировка starting tomorrow at 14:00. An explicit date or time clarification supplies that field for the preceding request. Preserve its title and any time or date already given.',
             'For clarify, detail must be one of title, date, time, subject, action. Never ask for confirmation.',
             'A complete request to delete an event must call delete_event even if the user has not confirmed. CDMM finds the event and handles confirmation.',
             'When following up on a delete request, reuse its title or date from recent commands if the user only supplies the missing detail.',
             'Resolve relative dates against the supplied local time. Dates are YYYY-MM-DD,',
             'date-times are YYYY-MM-DDTHH:mm in that same zone. Never invent missing titles or times.',
-            'Use recent commands only to resolve references in the current instruction.',
+            'Use recent commands only when the user explicitly refers to something just shown. For a mutation of an unidentified event, task or subject, call the requested mutation tool with only the selectors the user actually supplied. The server asks which record and offers choices. Never invent a title or choose a candidate for the user.',
             'A recent schedule result includes the events actually shown to the user. If the user refers to that single event, copy its exact title, date and original start time into delete_event, update_event, move_event or duplicate_event. Keep the requested new date-time separate in start.',
             'For delete_event use the exact event title, date if specified, and time (HH:mm) if specified. For update_event or delete_event of a repeated event, use scope single, following (this and future) or series (whole series) only as requested. A single occurrence is the default. An explicitly requested entire series uses scope series.',
             'For moving an event, date is the date before moving and start is the new local date-time.',
@@ -184,8 +301,9 @@ export async function interpretAssistantCommand(body, {
             'For «какие у меня есть предметы», «покажи предметы» or other requests to read the subject list, call list_subjects. Ignore earlier TODO context when the current request explicitly asks for subjects.',
             'For calendar event edits use update_event. subject is the new subject name or clear, kind is real or plan, focus is 1 (scattered), 2 (okay), 3 (deep) or clear. For event reminders use comma-separated minutes before start, with 0 at start. addReminders preserves existing reminders. notifyBefore replaces the full list or clear removes all. To change one lead while keeping others use replaceReminder as old,new.',
             'Use update_subject to change color (hex RGB) or weeklyGoalMinutes (whole minutes or clear). «Поставь недельную цель по математике 3 часа» is update_subject with name Математика and weeklyGoalMinutes 180. Use update_event to change named fields. Include date only when the user specifies the occurrence date. To change duration use durationMinutes (whole minutes as a string), leaving start and end unset unless the user explicitly changes the start. For «поменяй длительность эвента Тренировка на 1 час» use update_event with title Тренировка and durationMinutes 60. The server looks up the event and calculates the end. Use duplicate_event for copying to a new start.',
+            '«Запусти сессию по русскому языку» means focus_start with subject Русский язык. A subject stated after «начни сессию» or «запусти фокус-сессию» is the subject. Ask which subject only when none was supplied.',
             'Use read_day_note, write_day_note (mode append for add, replace only when explicitly requested, or clear), focus_start, focus_finish, focus_rate (1, 2 or 3), focus_summary (inclusive date range) and set_theme (light or dark) when requested.',
-            'Day checklists are TODOs scheduled that day. Use list_todos with scheduledDate for reading, create_todo with scheduledDate for adding, and targetDate to select a checklist task for editing, finishing or deleting. Use plan_todo for putting an existing task onto the timeline. «Поставь эту таску на сегодня на 18:00» means plan_todo with start at 18:00 today. When «эту таску» refers to the last task, omit task selectors. The requested date is the new start, not targetDate. Omit estMinutes unless the user explicitly gives a new duration.',
+            'For «какие задачи у меня сегодня открыты?» use list_todos with status open and scheduledDate equal to the local date. Day checklists are TODOs scheduled that day. Use list_todos with scheduledDate for reading, create_todo with scheduledDate for adding, and targetDate to select a checklist task for editing, finishing or deleting. Use plan_todo for putting an existing task onto the timeline. «Поставь эту таску на сегодня на 18:00» means plan_todo with start at 18:00 today. When «эту таску» refers to the last task, omit task selectors. The requested date is the new start, not targetDate. Omit estMinutes unless the user explicitly gives a new duration.',
             'For update_todo reminderAt is a local date-time to add a notification, or clear to remove notifications. For create_event repeat can be daily, weekly, monthly or yearly and requires an inclusive until date. Event kind can be plan or real.',
             'Use open_screen when asked to open a page. Screen is calendar, study, todo, subjects, statistics or settings. Use sync_now when explicitly asked to sync.',
             'Use list_schedule only for calendar events. Use list_todos for reading TODO tasks, without requiring a date. For открытые, невыполненные or оставшиеся use status open; for выполненные use status completed; otherwise omit status.',
@@ -194,9 +312,9 @@ export async function interpretAssistantCommand(body, {
             'Inflect Russian words in dialogue, but copy referenced subject and event names exactly.',
             'Distinguish a scheduled day from a deadline. For swap use titles or 1-based positions.',
           ].join(' ') },
-          { role: 'user', content: JSON.stringify({ text, localTime, timeZone, recentCommands: history }) },
+          { role: 'user', content: JSON.stringify({ text: commandText, localTime, timeZone, recentCommands: history }) },
         ],
-        tool_choice: 'required',
+        tool_choice: 'auto',
         tools: Object.entries(offeredActions).map(([name, fields]) => ({
           type: 'function',
           function: {
@@ -216,10 +334,13 @@ export async function interpretAssistantCommand(body, {
     });
     if (!response.ok) throw new Error('Upstream error');
     result = await response.json();
-    const calls = result.choices?.[0]?.message?.tool_calls;
-    if (calls?.length !== 1) throw new Error('Expected one tool call');
-    const { name, arguments: raw } = calls[0].function;
-    const args = JSON.parse(raw);
+    const choice = result.choices?.[0];
+    const calls = choice?.message?.tool_calls ?? [];
+    const content = choice?.message?.content;
+    const plainAnswer = calls.length === 0 && choice?.finish_reason === 'stop' && typeof content === 'string';
+    if (calls.length !== 1 && !plainAnswer) throw new Error('Expected one tool call or a text response');
+    const name = plainAnswer ? 'answer' : calls[0].function.name;
+    const args = plainAnswer ? { message: content.trim() } : JSON.parse(calls[0].function.arguments);
     if (!Object.hasOwn(offeredActions, name) || !args || Array.isArray(args) || typeof args !== 'object' ||
         Object.entries(args).some(([field, value]) =>
           !availableFields(actions[name]).includes(field) || typeof value !== 'string' || !value.trim() || value.length > 1000) ||
@@ -248,7 +369,8 @@ export async function interpretAssistantCommand(body, {
     if (name === 'create_todo' && !args.scheduledDate && /(?:^|\s)на (?:сегодняшний день|сегодня)(?=$|[\s.,!?])/iu.test(text)) {
       args.scheduledDate = localTime.slice(0, 10);
     }
-    return { action: name, args, usage: result.usage ?? null };
+    const refersBack = /(?:^|[^\p{L}])(?:е[её]|его|это|этот|эту|последн\p{L}*)(?=$|[^\p{L}])/iu.test(text);
+    return { action: name, args, usage: result.usage ?? null, ...(todoActions.includes(name) && !refersBack ? { useRecent: false } : {}) };
   } catch {
     throw failure(502, 'Could not interpret the command via OpenRouter');
   }
@@ -329,29 +451,96 @@ export function executeAssistantCommand(db, userId, command, zone, id, text) {
   }
 }
 
+function normalizeName(value) {
+  return value.trim().toLocaleLowerCase('ru').replaceAll('ё', 'е').replace(/\s+/g, ' ');
+}
+
+function subjectSuggestions(subjects, query) {
+  const words = (value) => normalizeName(value).match(/[\p{L}\p{N}]+/gu) ?? [];
+  const terms = words(query);
+  return subjects.map((subject) => {
+    const name = words(subject.name);
+    const score = terms.reduce((sum, term) => sum + Math.max(0, ...name.map((word) => {
+      if (term === word) return 4;
+      const length = Math.min(term.length, word.length);
+      if (length >= 3 && term.slice(0, length) === word.slice(0, length)) return 2;
+      if (length >= 5 && term.slice(0, 4) === word.slice(0, 4)) return 1;
+      return 0;
+    })), 0);
+    return { subject, score };
+  }).filter(({ score }) => score > 0)
+    .sort((a, b) => b.score - a.score || a.subject.name.localeCompare(b.subject.name, 'ru'))
+    .slice(0, 3).map(({ subject }) => subject);
+}
+
 function capitalize(value) {
   return value.replace(/^[^\p{L}]*\p{L}/u, prefix => prefix.toLocaleUpperCase('ru'));
 }
 
-function applyCommand(db, userId, { action, args, usage }, zone, requestId) {
+function applyCommand(db, userId, { action, args, usage, useRecent = true, selected, eventDetails }, zone, requestId) {
   const reply = (message, context = { action, args }) => ({
     action, message, usage: usage ?? null, context, at: Date.now(),
   });
   if (action === 'clarify') {
     const detail = Object.hasOwn(clarificationQuestions, args.detail) ? args.detail : 'action';
-    return reply(clarificationQuestions[detail], { action, args: { detail } });
+    return reply(eventDetails && detail === 'title' ? 'Как называется событие?' : clarificationQuestions[detail], {
+      action, args: { detail }, ...(eventDetails ? { eventDetails } : {}),
+    });
   }
   if (action === 'answer') return reply(args.message, { action });
   const state = getState(db, userId);
   const iso = (ms) => new Date(ms).toISOString();
   const localTime = (value) => calendarTime(value, zone);
-  const normalize = (value) => value.trim().toLocaleLowerCase('ru').replaceAll('ё', 'е');
-  const find = (records, key, label) => {
-    const matches = records.filter((record) => normalize(label(record)) === normalize(key));
-    if (matches.length !== 1) throw failure(422, 'Уточни название: «' + key + '»');
-    return matches[0];
+  const normalize = normalizeName;
+  if (action === 'repeat_choices') {
+    const previous = latestAssistantResult(db, userId, zone);
+    return previous?.pendingChoice ? { ...previous, at: Date.now() } : reply('Повтори исходный запрос.');
+  }
+  if (action === 'choose_record') {
+    const pending = latestAssistantResult(db, userId, zone)?.pendingChoice;
+    const reference = pending?.references.find(({ selection }) => selection === args.selection);
+    if (!reference) return reply('Список уже устарел. Повтори исходный запрос.');
+    if (!state[pending.entity].some(({ id, updatedAt }) => id === reference.id && updatedAt === reference.updatedAt)) {
+      return reply('Выбранная запись изменилась. Повтори исходный запрос.');
+    }
+    return applyCommand(db, userId, { ...pending.command, usage,
+      selected: { ...pending.command.selected, [pending.field]: reference } }, zone, requestId);
+  }
+  const choicesFor = (entity, field, options, question, nameOf, describe, colorOf) => {
+    const shown = options.slice(0, 5);
+    const references = shown.map(({ id, updatedAt }) => ({ id, updatedAt, selection: randomUUID() }));
+    const recordChoices = shown.map((record, i) => ({ name: nameOf(record), selection: references[i].selection }));
+    const items = shown.map((record, i) => ({ text: (i + 1) + '. ' + describe(record), color: colorOf(record) }));
+    const title = shown.length ? question + ' Назови номер или точное название.' : question;
+    return {
+      ...reply([title, ...items.map(({ text }) => text)].join(' '), { action, args, recordChoices }),
+      list: { title, items, remaining: options.length - shown.length },
+      pendingChoice: { entity, field, references, command: { action, args, useRecent, selected } },
+    };
   };
-  const subjectId = args.subject && !(['update_todo', 'update_event'].includes(action) && args.subject === 'clear') ? find(state.subjects, args.subject, (s) => s.name).id : '';
+  const resolveSubject = (field, query) => {
+    if (selected?.[field]) {
+      const { id, updatedAt } = selected[field];
+      return state.subjects.find((record) => record.id === id && record.updatedAt === updatedAt);
+    }
+    const matches = query ? state.subjects.filter(({ name }) => normalize(name) === normalize(query)) : [];
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+  const askSubject = (field, query) => {
+    const subjects = state.subjects;
+    if (!subjects.length) return reply('В CDMM пока нет предметов.');
+    const exact = query ? subjects.filter(({ name }) => normalize(name) === normalize(query)) : [];
+    const similar = query ? subjectSuggestions(subjects, query) : [];
+    const options = exact.length ? exact : similar.length ? similar : [...subjects].sort((a, b) => a.name.localeCompare(b.name, 'ru'));
+    const question = query && !exact.length ? 'Предмет «' + query + '» не найден. Какой именно предмет выбрать?' : 'Какой именно предмет выбрать?';
+    const result = choicesFor('subjects', field, options, question, (subject) => subject.name, (subject) => subject.name, (subject) => subject.color);
+    result.context.shownSubjects = options.slice(0, 5).map(({ name }) => name);
+    return result;
+  };
+  const needsSubject = action === 'focus_start' || (args.subject && !(['update_todo', 'update_event'].includes(action) && args.subject === 'clear'));
+  const subject = needsSubject ? resolveSubject('subject', args.subject) : null;
+  if (needsSubject && !subject) return askSubject('subject', args.subject);
+  const subjectId = subject?.id ?? '';
   const now = Date.now();
   const base = { id: randomUUID(), title: args.title === undefined ? undefined : capitalize(args.title.trim()), subjectId, createdAt: iso(now) };
   const save = (entity, records) => applyChanges(db, userId, {
@@ -391,7 +580,8 @@ function applyCommand(db, userId, { action, args, usage }, zone, requestId) {
     return reply('Сначала запроси актуальный список или назови, что удалить.');
   }
   if (action === 'update_subject') {
-    const subject = find(state.subjects, args.name, (record) => record.name);
+    const subject = resolveSubject('name', args.name);
+    if (!subject) return askSubject('name', args.name);
     const patch = {};
     if (args.color !== undefined) {
       if (!/^#[0-9a-f]{6}$/i.test(args.color)) throw failure(422, 'Уточни цвет предмета');
@@ -414,7 +604,8 @@ function applyCommand(db, userId, { action, args, usage }, zone, requestId) {
     return reply('Создан предмет: ' + name);
   }
   if (action === 'rename_subject' || action === 'delete_subject') {
-    const subject = find(state.subjects, args.name, (record) => record.name);
+    const subject = resolveSubject('name', args.name);
+    if (!subject) return askSubject('name', args.name);
     if (action === 'delete_subject') return requestSubjectDeletion(subject);
     const name = capitalize(args.newName.trim());
     if (state.subjects.some((record) => record.id !== subject.id && normalize(record.name) === normalize(name))) {
@@ -450,8 +641,8 @@ function applyCommand(db, userId, { action, args, usage }, zone, requestId) {
   if (action === 'set_voice' || action === 'set_signal') {
     const data = {};
     if (action === 'set_voice') {
-      const voice = geminiVoices.find((name) => normalize(name) === normalize(args.voice));
-      if (!voice && args.voice !== 'default') throw failure(422, 'Укажи название голоса Gemini');
+      const voice = simbaVoices.find((name) => normalize(name) === normalize(args.voice));
+      if (!voice && args.voice !== 'default') throw failure(422, 'Укажи название голоса Simba');
       data.assistantVoice = voice ?? '';
       data.assistantVoiceAt = Math.max(now, (Number(settings.assistantVoiceAt) || 0) + 1);
     } else {
@@ -546,7 +737,7 @@ function applyCommand(db, userId, { action, args, usage }, zone, requestId) {
     };
     const candidates = validIndex ? state.todos.filter((record) => {
       if (indexed && (record.id !== indexed.id || record.updatedAt !== indexed.updatedAt)) return false;
-      if (!hasSelector && record.id !== priorId) return false;
+      if (!hasSelector && (!useRecent || record.id !== priorId)) return false;
       return !selectors(record).includes(false);
     }) : [];
     if (candidates.length !== 1) {
@@ -561,11 +752,11 @@ function applyCommand(db, userId, { action, args, usage }, zone, requestId) {
         || b.record.updatedAt - a.record.updatedAt).map(({ record }) => record);
       if (!options.length) return reply('В TODO пока нет задач.');
       const shown = options.slice(0, 5);
-      const question = 'Какую задачу выбрать? Назови её номер.';
+      const question = 'Какую задачу выбрать? Назови её номер или точное название.';
       return {
         ...reply(question + ' ' + shown.map((record, index) => (index + 1) + '. ' + describeTodo(record)).join('. '),
           { action, args, shownTodos: shown.map(todoDetails), choosingTodo: true }),
-        list: { title: question, items: shown.map(t => item(t, describeTodo(t))), remaining: options.length - shown.length },
+        list: { title: question, items: shown.map((t, i) => item(t, (i + 1) + '. ' + describeTodo(t))), remaining: options.length - shown.length },
         todoReferences: shown.map(({ id, updatedAt }) => ({ id, updatedAt })),
         moreTodos: options.length > shown.length,
       };
@@ -659,15 +850,63 @@ function applyCommand(db, userId, { action, args, usage }, zone, requestId) {
   const showTime = new Intl.DateTimeFormat('ru-RU', { timeZone: zone, timeStyle: 'short' });
   const label = (event) => event.title || state.subjects.find((subject) => subject.id === event.subjectId)?.name || 'Событие';
   const describe = (event) => label(event) + ' ' + showTime.format(new Date(event.start)) + '–' + showTime.format(new Date(event.end));
+  const eventCandidates = (date, time) => {
+    if (date) localTime(date + 'T12:00');
+    if (time && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time)) throw failure(422, 'Уточни время начала');
+    return state.events.filter((event) => (!date || day.format(Date.parse(event.start)) === date) &&
+      (!time || showTime.format(Date.parse(event.start)) === time));
+  };
+  const resolveEvent = (records, field, title, hasTime = false) => {
+    if (selected?.[field]) {
+      const { id, updatedAt } = selected[field];
+      return { event: records.find((record) => record.id === id && record.updatedAt === updatedAt), options: records };
+    }
+    const exact = title ? records.filter((event) => normalize(label(event)) === normalize(title)) : records;
+    if (exact.length === 1 && (title || hasTime)) return { event: exact[0], options: exact };
+    const partial = title ? records.filter((event) => normalize(label(event)).includes(normalize(title))) : [];
+    return { options: exact.length ? exact : partial.length ? partial : records };
+  };
+  const askEvent = (field, options, question = 'Какое именно событие выбрать?') => {
+    if (!options.length) return reply('По этим дате и времени событий нет. Уточни название, дату или время.');
+    const sorted = [...options].sort((a, b) => Math.abs(Date.parse(a.start) - now) - Math.abs(Date.parse(b.start) - now));
+    return choicesFor('events', field, sorted, question, label,
+      (event) => day.format(Date.parse(event.start)) + ', ' + describe(event),
+      (event) => subjectColors.get(event.subjectId) ?? event.color ?? null);
+  };
+  if (action === 'next_event') {
+    let next;
+    let nextStart = Infinity;
+    for (const event of state.events) {
+      const start = Date.parse(event.start);
+      if (start > now && start < nextStart) {
+        next = event;
+        nextStart = start;
+      }
+    }
+    if (!next) return reply('Предстоящих событий в расписании нет.');
+    const date = day.format(nextStart);
+    const time = showTime.format(nextStart);
+    const when = date === day.format(now) ? 'Сегодня' : new Intl.DateTimeFormat('ru-RU', {
+      timeZone: zone, day: 'numeric', month: 'long',
+    }).format(nextStart);
+    return {
+      ...reply(when + ': ' + describe(next), { action, args, shownEvents: [{ title: label(next), date, time }] }),
+      eventReference: { id: next.id, updatedAt: next.updatedAt },
+    };
+  }
   if (action === 'list_todos') {
     const quadrant = args.quadrant ?? 'all';
     const prior = args.targetIndex ? latestAssistantResult(db, userId, zone)?.todoReferences?.[Number(args.targetIndex) - 1] : null;
     const at = args.at ? localTime(args.at) : null;
     const deadlineAt = args.deadlineAt ? localTime(args.deadlineAt) : null;
     const planned = new Map();
-    if (at !== null) {
+    if (at !== null || args.scheduledDate) {
       for (const event of state.events) {
-        if (event.kind === 'plan' && event.taskId && Math.floor(Date.parse(event.start) / 60_000) === at / 60_000) planned.set(event.taskId, event);
+        if (event.kind !== 'plan' || !event.taskId) continue;
+        const start = Date.parse(event.start);
+        if (at !== null ? Math.floor(start / 60_000) === at / 60_000 : day.format(start) === args.scheduledDate) {
+          planned.set(event.taskId, event);
+        }
       }
     }
     const targeted = todoSelectors.some((key) => args[key] !== undefined) || at !== null || deadlineAt !== null;
@@ -693,7 +932,7 @@ function applyCommand(db, userId, { action, args, usage }, zone, requestId) {
       const urgent = todo.urgent || (!todo.completed && !todo.autoUrgencyDismissed &&
         dueAt(todo) !== Infinity && day.format(dueAt(todo)) <= today);
       const group = todo.important ? (urgent ? 'both' : 'important') : (urgent ? 'urgent' : 'neither');
-      return (!args.scheduledDate || todo.scheduledDate === args.scheduledDate) && (quadrant === 'all' || quadrant === group);
+      return (!args.scheduledDate || todo.scheduledDate === args.scheduledDate || (at === null && planned.has(todo.id))) && (quadrant === 'all' || quadrant === group);
     }).sort((first, second) => Number(first.completed) - Number(second.completed) || dueAt(first) - dueAt(second));
     if (!tasks.length && targeted) return reply('По этому запросу задач не нашлось.');
     const describeMatch = (todo) => {
@@ -708,7 +947,7 @@ function applyCommand(db, userId, { action, args, usage }, zone, requestId) {
     }
     if (!tasks.length && args.status === 'active') return reply('В работе пока нет задач.');
     if (!tasks.length) return reply('Задач ' + todoQuadrants[quadrant] + ' нет.');
-    const listed = tasks.slice(0, 12);
+    const listed = args.scheduledDate && args.status === 'open' ? tasks : tasks.slice(0, 12);
     const shown = listed.map(todoDetails);
     const summary = listed.map((todo, index) => (index + 1) + '. ' + describeMatch(todo));
     const remaining = tasks.length - shown.length;
@@ -729,7 +968,10 @@ function applyCommand(db, userId, { action, args, usage }, zone, requestId) {
       pendingDeletion: { entity: 'todos', references },
     };
   }
-  if (action === 'cancel_delete') return reply('Удаление отменено');
+  if (action === 'cancel_delete') {
+    const previous = latestAssistantResult(db, userId, zone);
+    return reply(previous?.pendingChoice || previous?.context?.choosingTodo ? 'Действие отменено.' : 'Удаление отменено');
+  }
   if (action === 'confirm_delete') {
     const pending = latestAssistantResult(db, userId, zone)?.pendingDeletion;
     if (!pending) return reply('Сейчас нет удаления, ожидающего подтверждения. Повтори команду удаления с названием.');
@@ -792,7 +1034,7 @@ function applyCommand(db, userId, { action, args, usage }, zone, requestId) {
   if (action === 'delete_referenced_event') {
     const previous = latestAssistantResult(db, userId, zone);
     const reference = previous?.eventReference;
-    if (!reference) return reply('Укажи название или время события, которое нужно удалить.');
+    if (!reference) return applyCommand(db, userId, { action: 'delete_event', args: {}, usage }, zone, requestId);
     const event = state.events.find(({ id }) => id === reference.id);
     if (!event || event.updatedAt !== reference.updatedAt) {
       return reply('Событие уже изменено или удалено. Обнови расписание и повтори запрос.');
@@ -800,20 +1042,13 @@ function applyCommand(db, userId, { action, args, usage }, zone, requestId) {
     return requestEventDeletion(event);
   }
   if (action === 'delete_event') {
-    if (args.date) localTime(args.date + 'T12:00');
-    if (args.time && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(args.time)) throw failure(422, 'Уточни время начала');
-    const matches = state.events.filter((event) => normalize(label(event)) === normalize(args.title) &&
-      (!args.date || day.format(new Date(event.start)) === args.date) &&
-      (!args.time || showTime.format(new Date(event.start)) === args.time));
-    if (!matches.length) return reply('Событие «' + args.title + '» не найдено. Уточни название, дату или время.');
-    if (matches.length > 1 && args.scope === 'series' && matches[0].recurrenceId &&
-      matches.every((event) => event.recurrenceId === matches[0].recurrenceId)) return requestEventDeletion(matches[0]);
-    if (matches.length > 1) {
-      const options = matches.slice(0, 4).map((event) => day.format(new Date(event.start)) + ' ' + describe(event));
-      return { ...reply('Нашёл несколько событий. Уточни дату и время: ' + options.join(', ')),
-        list: { title: 'Уточни дату и время', items: options.map((text, i) => item(matches[i], text)), remaining: matches.length - options.length } };
+    const { event, options } = resolveEvent(eventCandidates(args.date, args.time), 'title', args.title, Boolean(args.time));
+    if (event) return requestEventDeletion(event);
+    if (args.title && args.scope === 'series' && options[0]?.recurrenceId &&
+        options.every((record) => normalize(label(record)) === normalize(args.title) && record.recurrenceId === options[0].recurrenceId)) {
+      return requestEventDeletion(options[0]);
     }
-    return requestEventDeletion(matches[0]);
+    return askEvent('title', options, 'Какое именно событие удалить?');
   }
   function applyEventSettings(record) {
     if (args.subject !== undefined) record.subjectId = subjectId;
@@ -850,7 +1085,7 @@ function applyCommand(db, userId, { action, args, usage }, zone, requestId) {
   }
   if (action === 'create_event') {
     const start = localTime(args.start);
-    const end = localTime(args.end);
+    const end = args.end === undefined ? start + 60 * 60_000 : localTime(args.end);
     if (end <= start) throw failure(422, 'Конец события должен быть после начала');
     const kind = args.kind ?? 'plan';
     if (!['plan', 'real'].includes(kind) || (kind === 'real' && !subjectId)) throw failure(422, 'Для фактического события укажи предмет');
@@ -889,18 +1124,13 @@ function applyCommand(db, userId, { action, args, usage }, zone, requestId) {
       }
       if (occurrences.length > 1) event.recurrenceId = recurrenceId;
       save('events', occurrences);
-      return reply('Добавлено событий: ' + occurrences.length + '. Первое: ' + describe(event));
+      return { ...reply('Добавлено событий: ' + occurrences.length + '. Первое: ' + describe(event)), eventAdded: true };
     }
-    return reply('Добавлено на ' + args.start.slice(0, 10) + ': ' + describe(event));
+    return { ...reply('Добавлено на ' + args.start.slice(0, 10) + ': ' + describe(event)), eventAdded: true };
   }
   if (action === 'update_event' || action === 'duplicate_event') {
-    if (args.date) localTime(args.date + 'T12:00');
-    const matches = state.events.filter((event) => normalize(label(event)) === normalize(args.title) &&
-      (!args.date || day.format(new Date(event.start)) === args.date) &&
-      (!args.time || showTime.format(new Date(event.start)) === args.time));
-    if (!matches.length) return reply('Событие «' + args.title + '» не найдено.');
-    if (matches.length > 1) return reply('Нашёл несколько событий «' + args.title + '». Повтори команду и укажи дату.');
-    const [event] = matches;
+    const { event, options } = resolveEvent(eventCandidates(args.date, args.time), 'title', args.title, Boolean(args.time));
+    if (!event) return askEvent('title', options, 'Какое именно событие выбрать?');
     const duplicate = action === 'duplicate_event';
     const patch = {};
     if (args.newTitle !== undefined) patch.title = capitalize(args.newTitle.trim());
@@ -936,7 +1166,7 @@ function applyCommand(db, userId, { action, args, usage }, zone, requestId) {
     return reply(changes.length > 1 ? 'Обновлено событий: ' + changes.length
       : (duplicate ? 'Скопировано: ' : 'Обновлено: ') + describe(updated));
   }
-  localTime(args.date + 'T12:00');
+  if (args.date) localTime(args.date + 'T12:00');
   if (action === 'find_free_time') {
     const from = localTime(args.date + 'T' + (args.from ?? '09:00'));
     const to = localTime(args.date + 'T' + (args.to ?? '21:00'));
@@ -982,7 +1212,12 @@ function applyCommand(db, userId, { action, args, usage }, zone, requestId) {
       result.eventReference = { id: events[0].id, updatedAt: events[0].updatedAt };
     }
     if ((!time && !title && !subjectId) || events.length > 1) {
-      result.list = { title: 'Расписание · ' + args.date + (time ? ' · ' + time : ''), items: shown.map(e => item(e, describe(e))), remaining };
+      result.list = {
+        title: 'Расписание · ' + args.date + (time ? ' · ' + time : ''),
+        items: shown.map(e => item(e, describe(e))),
+        remaining,
+        extraItems: events.slice(shown.length).map(e => item(e, describe(e))),
+      };
     }
     return result;
   }
@@ -994,15 +1229,29 @@ function applyCommand(db, userId, { action, args, usage }, zone, requestId) {
     return { ...event, start: iso(start), end: iso(start + duration) };
   };
   if (action === 'move_event') {
-    const candidates = args.time ? events.filter((event) => showTime.format(new Date(event.start)) === args.time) : events;
-    const event = moved(find(candidates, args.title, label), localTime(args.start));
+    const target = resolveEvent(eventCandidates(args.date, args.time), 'title', args.title, Boolean(args.time));
+    if (!target.event) return askEvent('title', target.options, 'Какое именно событие перенести?');
+    const event = moved(target.event, localTime(args.start));
     save('events', [event]);
     return reply('Перенесено на ' + args.start.slice(0, 10) + ': ' + describe(event),
       { action, args: { title: label(event), date: args.start.slice(0, 10), start: args.start } });
   }
-  const select = (key) => /^\d+$/.test(key) ? events[Number(key) - 1] : find(events, key, label);
-  const pair = [select(args.first), select(args.second)];
-  if (!pair[0] || !pair[1] || pair[0].id === pair[1].id) throw failure(422, 'Укажи два разных события');
+  const pair = [];
+  for (const field of ['first', 'second']) {
+    const key = args[field];
+    const numbered = /^\d+$/.test(key) ? events[Number(key) - 1] : null;
+    const target = numbered && !selected?.[field] ? { event: numbered } : resolveEvent(events, field, key);
+    if (!target.event) {
+      const result = askEvent(field, target.options, field === 'first' ? 'Какое событие выбрать первым?' : 'Какое событие выбрать вторым?');
+      if (pair.length && result.pendingChoice) {
+        const [{ id, updatedAt }] = pair;
+        result.pendingChoice.command.selected = { ...selected, first: { id, updatedAt } };
+      }
+      return result;
+    }
+    pair.push(target.event);
+  }
+  if (pair[0].id === pair[1].id) throw failure(422, 'Укажи два разных события');
   pair.sort((first, second) => Date.parse(first.start) - Date.parse(second.start));
   const [first, second] = pair;
   const newSecond = moved(second, Date.parse(first.start));

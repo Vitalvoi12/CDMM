@@ -14,7 +14,7 @@ test('requests one bounded OpenRouter tool call using the phone time zone', asyn
     request: async (url, options) => {
       const body = JSON.parse(options.body);
       assert.equal(url, 'https://openrouter.ai/api/v1/chat/completions');
-      assert.equal(body.model, 'deepseek/deepseek-v4-flash');
+      assert.equal(body.model, 'qwen/qwen3.7-flash');
       assert.equal(body.provider.require_parameters, true);
       assert.equal(JSON.parse(body.messages[1].content).recentCommands[0].args.name, 'математика');
       assert.equal(JSON.parse(body.messages[1].content).localTime, '2026-11-28 08:00');
@@ -24,6 +24,17 @@ test('requests one bounded OpenRouter tool call using the phone time zone', asyn
     },
   });
   assert.equal(result.action, 'list_schedule');
+});
+
+test('accepts a completed Qwen text reply as an answer', async () => {
+  const result = await interpretAssistantCommand({ text: 'Сколько будет два плюс два?', timeZone: 'Europe/Berlin' }, {
+    key: 'test',
+    request: async () => Response.json({
+      choices: [{ finish_reason: 'stop', message: { content: ' Четыре. ' } }],
+    }),
+  });
+  assert.equal(result.action, 'answer');
+  assert.deepEqual(result.args, { message: 'Четыре.' });
 });
 
 test('a spoken duration change updates the named event without a date', async (t) => {
@@ -40,7 +51,7 @@ test('a spoken duration change updates the named event without a date', async (t
     request: async (url, options) => {
       const { tools } = JSON.parse(options.body);
       assert.deepEqual(tools.map(({ function: { name } }) => name), ['update_event', 'clarify']);
-      assert.deepEqual(tools[0].function.parameters.required, ['title']);
+      assert.deepEqual(tools[0].function.parameters.required, []);
       return Response.json({ choices: [{ message: { tool_calls: [{
         function: { name: 'update_event', arguments: JSON.stringify({ title, durationMinutes: '60' }) },
       }] } }] });
@@ -51,7 +62,7 @@ test('a spoken duration change updates the named event without a date', async (t
   assert.equal(event.start, '2026-11-29T20:30:00.000Z');
   assert.equal(event.end, '2026-11-29T21:30:00.000Z');
   run('create-another', 'create_event', { title, start: '2026-11-30T10:00', end: '2026-11-30T10:30' });
-  assert.match(run('ambiguous', command.action, command.args).message, /укажи дату/);
+  assert.match(run('ambiguous', command.action, command.args).message, /Какое именно событие/);
   assert.equal(getState(db, 'alice').events.find(({ id }) => id === event.id).end, event.end);
 });
 
@@ -218,4 +229,204 @@ test('a time-specific question keeps only matching calendar events and tasks', a
   const deadline = await ask('Какую задачу надо сдать к 11:00?', 'list_todos', {});
   assert.match(run('deadline-query', deadline.action, deadline.args).message, /^Сдать эссе/);
   assert.deepEqual(run('date-query', 'list_todos', { scheduledDate: date }).context.args, { scheduledDate: date });
+});
+
+test('next event skips an ongoing event and can find the next date', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cdmm-assistant-'));
+  const db = openDb(dir);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+  db.prepare('INSERT INTO users VALUES (?, ?, ?, ?, ?)').run('alice', 'alice', 'unused', 'unused', Date.now());
+  const text = 'Какое у меня событие следующее по расписанию?';
+  const timeZone = 'Europe/Moscow';
+  const command = await interpretAssistantCommand({ text, timeZone }, { key: '' });
+  assert.equal(command.action, 'next_event');
+  const run = (id, action, args) => executeAssistantCommand(db, 'alice', { action, args }, timeZone, id, id);
+  assert.match(run('empty', command.action, command.args).message, /Предстоящих событий.*нет/);
+  const format = new Intl.DateTimeFormat('sv-SE', {
+    timeZone, dateStyle: 'short', timeStyle: 'short',
+  });
+  const now = Date.now();
+  run('ongoing', 'create_event', { title: 'Текущее', start: format.format(now - 3600000).replace(' ', 'T'),
+    end: format.format(now + 3600000).replace(' ', 'T') });
+  const tomorrow = format.format(now + 86400000).slice(0, 10);
+  run('later', 'create_event', { title: 'Позднее', start: tomorrow + 'T15:00', end: tomorrow + 'T16:00' });
+  run('next', 'create_event', { title: 'Следующее', start: tomorrow + 'T11:00', end: tomorrow + 'T12:00' });
+  const result = run('query', command.action, command.args);
+  assert.match(result.message, /Следующее 11:00–12:00/);
+  assert.deepEqual(result.context.shownEvents, [{ title: 'Следующее', date: tomorrow, time: '11:00' }]);
+  assert.ok(result.eventReference);
+});
+
+test('an explicit focus session command starts the named subject', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cdmm-assistant-'));
+  const db = openDb(dir);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+  db.prepare('INSERT INTO users VALUES (?, ?, ?, ?, ?)').run('alice', 'alice', 'unused', 'unused', Date.now());
+  const text = 'Запусти сессию русский язык.';
+  const timeZone = 'Europe/Moscow';
+  const options = { key: '' };
+  const command = await interpretAssistantCommand({ text, timeZone }, options);
+  assert.deepEqual(command, { action: 'focus_start', args: { subject: 'русский язык' }, usage: null });
+  const run = (id, action, args) => executeAssistantCommand(db, 'alice', { action, args }, timeZone, id, id);
+  assert.match(run('missing', command.action, command.args).message, /нет предметов/);
+  assert.equal(getState(db, 'alice').settings?.data?.activeSession, undefined);
+  run('create', 'create_subject', { name: 'Русский язык' });
+  assert.equal(run('start', command.action, command.args).message, 'Фокус-сессия начата');
+  const state = getState(db, 'alice');
+  assert.equal(state.settings.data.activeSession.subjectId, state.subjects[0].id);
+  run('finish', 'focus_finish', {});
+  run('second-subject', 'create_subject', { name: 'Русская литература' });
+  run('unrelated', 'create_subject', { name: 'Физика' });
+  const suggestions = run('suggest', 'focus_start', { subject: 'русскому языку' });
+  assert.deepEqual(suggestions.context.shownSubjects, ['Русский язык', 'Русская литература']);
+  assert.equal(getState(db, 'alice').settings.data.activeSession, null);
+  for (const text of ['1', 'первый', 'Русский язык']) {
+    const followup = await interpretAssistantCommand({ text, timeZone }, {
+      ...options, history: getAssistantHistory(db, 'alice', timeZone),
+    });
+    assert.equal(followup.action, 'choose_record');
+    assert.equal(followup.args.selection, suggestions.context.recordChoices[0].selection);
+  }
+  const resume = await interpretAssistantCommand({ text: 'Русский язык', timeZone }, {
+    ...options, history: getAssistantHistory(db, 'alice', timeZone),
+  });
+  assert.equal(run('picked-subject', resume.action, resume.args).message, 'Фокус-сессия начата');
+  assert.equal(getState(db, 'alice').settings.data.activeSession.subjectId, state.subjects[0].id);
+});
+
+test('ambiguous mutations offer numbered choices and retain the original edit or deletion', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cdmm-assistant-'));
+  const db = openDb(dir);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+  db.prepare('INSERT INTO users VALUES (?, ?, ?, ?, ?)').run('alice', 'alice', 'unused', 'unused', Date.now());
+  const timeZone = 'Europe/Moscow';
+  const run = (id, action, args) => executeAssistantCommand(db, 'alice', { action, args }, timeZone, id, id);
+  const pick = async (id, text) => {
+    const command = await interpretAssistantCommand({ text, timeZone }, {
+      key: '', history: getAssistantHistory(db, 'alice', timeZone),
+    });
+    return run(id, command.action, command.args);
+  };
+  run('first', 'create_event', { title: 'Тренировка утром', start: '2026-11-29T09:00', end: '2026-11-29T10:00' });
+  run('second', 'create_event', { title: 'Тренировка вечером', start: '2026-11-29T18:00', end: '2026-11-29T19:00' });
+  const eventOptions = run('edit', 'update_event', { title: 'Тренировка', durationMinutes: '30' });
+  assert.equal(eventOptions.list.items.length, 2);
+  assert.ok(getState(db, 'alice').events.every(({ start, end }) => Date.parse(end) - Date.parse(start) === 3600000));
+  assert.match((await pick('event-choice', 'Тренировка вечером')).message, /Обновлено/);
+  const events = getState(db, 'alice').events;
+  assert.equal(events.find(({ title }) => title.endsWith('вечером')).end, '2026-11-29T15:30:00.000Z');
+  run('subject-a', 'create_subject', { name: 'Русский язык' });
+  run('subject-b', 'create_subject', { name: 'Русская литература' });
+  const subjects = run('subject-delete', 'delete_subject', {});
+  assert.equal(subjects.list.items.length, 2);
+  assert.equal(getState(db, 'alice').subjects.length, 2);
+  const pending = await pick('subject-choice', 'второй');
+  assert.equal(pending.pendingDeletion.entity, 'subjects');
+  assert.equal(getState(db, 'alice').subjects.length, 2);
+  run('reject', 'cancel_delete', {});
+  assert.equal(getState(db, 'alice').subjects.length, 2);
+  run('todo-a', 'create_todo', { title: 'Конспект' });
+  run('todo-b', 'create_todo', { title: 'Доклад' });
+  const command = await interpretAssistantCommand({ text: 'Удали задачу', timeZone }, {
+    key: 'test', history: getAssistantHistory(db, 'alice', timeZone),
+    request: async () => Response.json({ choices: [{ message: { tool_calls: [{
+      function: { name: 'delete_todo', arguments: '{}' },
+    }] } }] }),
+  });
+  const tasks = executeAssistantCommand(db, 'alice', command, timeZone, 'task-delete', 'Удали задачу');
+  assert.equal(tasks.list.items.length, 2);
+  assert.equal(tasks.pendingDeletion, undefined);
+  assert.match((await pick('task-choice', 'Конспект')).message, /Удалить задачу «Конспект»/);
+  assert.equal(getState(db, 'alice').todos.length, 2);
+});
+
+test('creates a named event with a start time supplied immediately or after clarification', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cdmm-assistant-'));
+  const db = openDb(dir);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+  db.prepare('INSERT INTO users VALUES (?, ?, ?, ?, ?)').run('alice', 'alice', 'unused', 'unused', Date.now());
+  const timeZone = 'Europe/Moscow';
+  const original = 'поставь завтра эвент Тренировка';
+  const now = new Date('2026-11-29T22:00:00Z');
+  const direct = await interpretAssistantCommand({ text: original + ' на 14:00', timeZone }, { now });
+  executeAssistantCommand(db, 'alice', { action: 'clarify', args: { detail: 'time' } }, timeZone, 'ask', original);
+  const history = getAssistantHistory(db, 'alice', timeZone);
+  const reply = await interpretAssistantCommand({ text: 'на 14:00', timeZone }, { now, history });
+  assert.deepEqual(reply, direct);
+  assert.equal(reply.args.title, 'Тренировка');
+  executeAssistantCommand(db, 'alice', reply, timeZone, 'answer', 'на 14:00');
+  const [event] = getState(db, 'alice').events;
+  assert.equal(event.start, '2026-12-01T11:00:00.000Z');
+  assert.equal(event.end, '2026-12-01T12:00:00.000Z');
+});
+
+test('schedule replies include every event past the existing preview in order', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cdmm-assistant-'));
+  const db = openDb(dir);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+  db.prepare('INSERT INTO users VALUES (?, ?, ?, ?, ?)').run('alice', 'alice', 'unused', 'unused', Date.now());
+  const run = (id, action, args) => executeAssistantCommand(db, 'alice', { action, args }, 'UTC', id, id);
+  const date = '2026-11-30';
+  for (let index = 10; index >= 0; index--) {
+    const hour = String(index + 8).padStart(2, '0');
+    run('create-' + index, 'create_event', { title: 'Event ' + index, start: date + 'T' + hour + ':00' });
+  }
+  const { list } = run('schedule', 'list_schedule', { date });
+  assert.equal(list.items.length, 8);
+  assert.equal(list.remaining, 3);
+  assert.equal(list.extraItems.length, 3);
+  [...list.items, ...list.extraItems].forEach(({ text }, index) => {
+    assert.match(text, new RegExp('Event ' + index + '(?!\\d)'));
+  });
+});
+
+test('a date-only reply continues event creation with the original title and time', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cdmm-assistant-'));
+  const db = openDb(dir);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+  db.prepare('INSERT INTO users VALUES (?, ?, ?, ?, ?)').run('alice', 'alice', 'unused', 'unused', Date.now());
+  const timeZone = 'Europe/Berlin';
+  const now = new Date('2026-11-30T23:30:00Z');
+  const original = 'добавь событие Тренировка на 14:00';
+  const options = { now, key: null };
+  const question = await interpretAssistantCommand({ text: original, timeZone }, options);
+  assert.deepEqual(question, { action: 'clarify', args: { detail: 'date' }, usage: null });
+  executeAssistantCommand(db, 'alice', question, timeZone, 'ask-date', original);
+  const history = getAssistantHistory(db, 'alice', timeZone);
+  for (const [text, date] of [['сегодня', '2026-12-01'], ['на завтра.', '2026-12-02'], ['послезавтра', '2026-12-03']]) {
+    const reply = await interpretAssistantCommand({ text, timeZone }, { ...options, history });
+    assert.deepEqual(reply, { action: 'create_event', args: { title: 'Тренировка', start: date + 'T14:00' }, usage: null });
+    if (text === 'сегодня') executeAssistantCommand(db, 'alice', reply, timeZone, 'date-answer', text);
+  }
+  const [event] = getState(db, 'alice').events;
+  assert.equal(event.title, 'Тренировка');
+  assert.equal(event.start, '2026-12-01T13:00:00.000Z');
+});
+
+test('an untitled event remembers the clock across repeated and reordered clarification answers', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cdmm-assistant-'));
+  const db = openDb(dir);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+  const timeZone = 'Europe/Berlin';
+  for (const [user, answers] of [
+    ['title-first', ['Тренировка', 'сегодня']],
+    ['date-first', ['сегодня', 'Тренировка']],
+  ]) {
+    db.prepare('INSERT INTO users VALUES (?, ?, ?, ?, ?)').run(user, user, 'unused', 'unused', Date.now());
+    const original = 'добавь эвент на 15:00';
+    const run = async (text, id) => {
+      const command = await interpretAssistantCommand({ text, timeZone }, {
+        key: null, now: new Date('2026-11-30T12:00:00Z'), history: getAssistantHistory(db, user, timeZone),
+      });
+      return executeAssistantCommand(db, user, command, timeZone, id, text);
+    };
+    assert.equal((await run(original, 'first')).message, 'Как называется событие?');
+    assert.equal((await run('на 15:00', 'repeated-time')).message, 'Как называется событие?');
+    const next = await run(answers[0], 'first-answer');
+    assert.equal(next.message, user === 'title-first' ? 'На какую дату?' : 'Как называется событие?');
+    await run(answers[1], 'second-answer');
+    const [event] = getState(db, user).events;
+    assert.equal(event.title, 'Тренировка');
+    assert.equal(event.start, '2026-11-30T14:00:00.000Z');
+  }
 });

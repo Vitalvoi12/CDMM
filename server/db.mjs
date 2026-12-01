@@ -344,7 +344,7 @@ export function getState(db, userId) {
     eventEdits: db.prepare('SELECT * FROM event_edits WHERE user_id = ?').all(userId).map((r) => rowToPayload('eventEdits', r)),
     dayNotes: db.prepare('SELECT * FROM day_notes WHERE user_id = ?').all(userId).map((r) => rowToPayload('dayNotes', r)),
     dayTasks: db.prepare('SELECT * FROM day_tasks WHERE user_id = ?').all(userId).map((r) => rowToPayload('dayTasks', r)),
-    tombstones: db.prepare('SELECT entity, key FROM tombstones WHERE user_id = ?').all(userId),
+    tombstones: db.prepare('SELECT entity, key, updated_at AS updatedAt FROM tombstones WHERE user_id = ?').all(userId),
     settings,
     cursor: db.prepare('SELECT COALESCE(MAX(seq), 0) AS c FROM change_log WHERE user_id = ?').get(userId).c,
   };
@@ -557,7 +557,10 @@ export function applyChanges(db, userId, dirty) {
     }
     // Do not resurrect tombstoned records.
     const tomb = db.prepare('SELECT updated_at FROM tombstones WHERE user_id = ? AND entity = ? AND key = ?').get(userId, entity, rec.id);
-    if (tomb && tomb.updated_at >= ts) return;
+    if (tomb && tomb.updated_at >= ts) {
+      forced.push({ entity, key: rec.id, deleted: true, payload: null });
+      return;
+    }
 
     // Partial records are accepted: absent keys inherit the existing row
     // (an explicit null still clears a nullable column).
@@ -639,6 +642,9 @@ export function applyChanges(db, userId, dirty) {
       `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})
        ON CONFLICT(${CONFLICT_TARGET[table] || 'id'}) DO UPDATE SET ${updates.join(', ')}`
     ).run(...params);
+    if (tomb) {
+      db.prepare('DELETE FROM tombstones WHERE user_id = ? AND entity = ? AND key = ?').run(userId, entity, rec.id);
+    }
     logChange(
       db, userId, entity, rec.id, false,
       rowToPayload(entity, { id: rec.id, ...colVals, updated_at: ts }), now
@@ -735,9 +741,10 @@ export function getChanges(db, userId, cursor, limit = 1000) {
     .prepare('SELECT seq, entity, key, deleted, payload FROM change_log WHERE user_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?')
     .all(userId, Number(cursor) || 0, limit);
   const last = db.prepare('SELECT COALESCE(MAX(seq), 0) AS c FROM change_log WHERE user_id = ?').get(userId).c;
+  const pageEnd = rows.at(-1)?.seq ?? last;
   return {
-    cursor: last,
-    hasMore: rows.length === limit && rows[rows.length - 1].seq < last,
+    cursor: pageEnd,
+    hasMore: pageEnd < last,
     changes: rows.map((r) => ({
       entity: r.entity,
       key: r.key,

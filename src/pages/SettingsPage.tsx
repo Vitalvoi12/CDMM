@@ -2,7 +2,7 @@ import { useState, useCallback, useEffect } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { getUsername, getToken, logoutRemote, clearSession } from '../services/auth';
 import { clearAllLocalData } from '../services/repositories';
-import { syncOnce } from '../services/serverSync';
+import { forceSync } from '../services/serverSync';
 import { useTheme } from '../hooks/useTheme';
 import { useUiScale, UI_SCALES } from '../hooks/useUiScale';
 import { useOverscrollSpring } from '../hooks/useOverscrollSpring';
@@ -76,7 +76,7 @@ export function SettingsPage({ onLogout }: SettingsPageProps) {
     setSyncError(null);
     void (async () => {
       try {
-        await syncOnce();
+        await forceSync();
         setSyncMessage(`Synced ${new Date().toLocaleTimeString()}`);
       } catch (err) {
         setSyncError(err instanceof Error ? err.message : 'Sync failed');
@@ -143,7 +143,7 @@ export function SettingsPage({ onLogout }: SettingsPageProps) {
               <button type="button" className={row} onClick={handleSync} disabled={syncing}>
                 <span className={`material-symbols-outlined m-ic s m-mut ${syncing ? 'animate-spin' : ''}`}>sync</span>
                 <div className="flex flex-col flex-1 min-w-0" style={{ padding: '8px 0' }}>
-                  <span>{syncing ? 'Syncing…' : 'Sync now'}</span>
+                  <span>{syncing ? 'Syncing…' : 'Force Sync'}</span>
                   {syncError ? (
                     <span role="alert" className="m-sm" style={{ color: 'var(--color-error)' }}>{syncError}</span>
                   ) : syncMessage ? (
@@ -239,7 +239,7 @@ export function SettingsPage({ onLogout }: SettingsPageProps) {
                     <span className={`material-symbols-outlined text-[14px] ${syncing ? 'animate-spin' : ''}`}>
                       sync
                     </span>
-                    {syncing ? 'Syncing…' : 'Sync'}
+                    {syncing ? 'Syncing…' : 'Force Sync'}
                   </button>
                   <button
                     type="button"
@@ -338,7 +338,7 @@ export function SettingsPage({ onLogout }: SettingsPageProps) {
                     <span className={`material-symbols-outlined text-[14px] ${syncing ? 'animate-spin' : ''}`}>
                       sync
                     </span>
-                    {syncing ? 'Syncing…' : 'Sync'}
+                    {syncing ? 'Syncing…' : 'Force Sync'}
                   </button>
                   {syncMessage && (
                     <span className="text-meta text-success">{syncMessage}</span>

@@ -72,3 +72,22 @@ test('moving a due task to a non-urgent quadrant preserves the deadline and sync
   const change = getChanges(db, 'user', 0).changes.filter(change => change.entity === 'todos').at(-1);
   assert.equal(change.payload.autoUrgencyDismissed, true);
 });
+
+test('sync cursor advances to the end of the returned page', (t) => {
+  const { db } = account(t);
+  applyChanges(db, 'user', {
+    events: [
+      { id: 'first', title: 'First', updatedAt: now },
+      { id: 'second', title: 'Second', updatedAt: now },
+    ],
+  });
+
+  const first = getChanges(db, 'user', 0, 1);
+  assert.equal(first.hasMore, true);
+  assert.deepEqual(first.changes.map((change) => change.key), ['first']);
+
+  const second = getChanges(db, 'user', first.cursor, 1);
+  assert.equal(second.hasMore, false);
+  assert.deepEqual(second.changes.map((change) => change.key), ['second']);
+  assert.equal(second.cursor, getState(db, 'user').cursor);
+});

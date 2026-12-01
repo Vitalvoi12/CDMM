@@ -1,13 +1,13 @@
 import {
   eventRepo, subjectRepo, todoRepo, tombstoneRepo, settingsRepo, eventEditRepo, dayNoteRepo, dayTaskRepo,
   migrateEventChecklists,
-  takeDirtySnapshot, clearDirtySnapshot, isSettingsDirty, clearSettingsDirty,
+  takeDirtySnapshot, clearDirtySnapshot, isDirtySnapshotCurrent, isSettingsDirty, clearSettingsDirty,
   subscribeRepoChanges, getSettingsRevision,
-  type SyncEntity,
+  type Tombstone, type SyncEntity,
 } from './repositories';
 import type { CalendarEvent, Subject, TodoTask, UserSettings, EventTimeEdit, DayNote, DayTaskList } from '../types';
 import { getToken, getCursor, setCursor, apiFetch } from './auth';
-import { isAndroidApp, nativeDataChanged } from './nativeBridge';
+import { nativeDataChanged } from './nativeBridge';
 
 export interface ServerChange {
   entity: string;
@@ -25,7 +25,7 @@ export interface ServerState {
   eventEdits?: EventTimeEdit[];
   dayNotes?: DayNote[];
   dayTasks?: DayTaskList[];
-  tombstones: { entity: string; key: string }[];
+  tombstones: Tombstone[];
   settings: { data: UserSettings; updatedAt: number } | null;
   cursor: number;
 }
@@ -59,13 +59,11 @@ subscribeRepoChanges(() => {
   pushSoon();
 });
 
-// Inside the Android app the home-screen widgets and alarms read the server
-// copy, so a local edit must reach the server at once, not on the next 90s
-// tick. Leaving the app (home button to look at the widget) flushes too.
+// Coalesce local writes and send them promptly on every device.
 let pushTimer: ReturnType<typeof setTimeout> | null = null;
 
 function pushSoon(): void {
-  if (!isAndroidApp() || !getToken()) return;
+  if (!getToken()) return;
   if (pushTimer) clearTimeout(pushTimer);
   pushTimer = setTimeout(flushPush, 800);
 }
@@ -138,7 +136,7 @@ function collectDirty() {
     eventEdits: [] as Array<EventTimeEdit & { updatedAt: number }>,
     dayNotes: [] as Array<DayNote & { updatedAt: number }>,
     dayTasks: [] as Array<DayTaskList & { updatedAt: number }>,
-    tombstones: tombstoneRepo.getAll().map((t) => ({ ...t })),
+    tombstones: tombstoneRepo.getAll().filter((t) => ids[t.entity]?.includes(t.key)),
     settings: undefined as { data: UserSettings; updatedAt: number } | undefined,
   };
   for (const id of ids.subjects) {
@@ -175,23 +173,23 @@ function collectDirty() {
 function applyChange(change: ServerChange): boolean {
   const entity = change.entity;
   if (change.deleted) {
-    if (entity !== 'subjects' && entity !== 'events' && entity !== 'todos' && entity !== 'eventEdits') return false;
-    const removed =
-      entity === 'subjects' ? subjectRepo.removeLocal(change.key)
-      : entity === 'events' ? eventRepo.removeLocal(change.key)
-      : entity === 'todos' ? todoRepo.removeLocal(change.key)
-      : eventEditRepo.removeLocal(change.key);
-    if (removed) {
-      // Remember the remote deletion so a stale local copy never comes back.
-      const t = tombstoneRepo.getAll().find((x) => x.entity === entity && x.key === change.key);
-      if (!t) {
-        // add() would mark dirty — push the tombstone back is harmless but
-        // noisy; record it quietly instead.
-        tombstoneRepo.replaceAll([...tombstoneRepo.getAll(), { entity, key: change.key, updatedAt: Date.now() }]);
+    if (entity === 'subjects' || entity === 'events' || entity === 'todos' ||
+        entity === 'eventEdits' || entity === 'dayNotes' || entity === 'dayTasks') {
+      if (!tombstoneRepo.has(entity, change.key)) {
+        tombstoneRepo.replaceAll([...tombstoneRepo.getAll(), {
+          entity, key: change.key, updatedAt: 0,
+        }]);
       }
     }
-    return removed;
+    if (entity === 'subjects') return subjectRepo.removeLocal(change.key);
+    if (entity === 'events') return eventRepo.removeLocal(change.key);
+    if (entity === 'todos') return todoRepo.removeLocal(change.key);
+    if (entity === 'eventEdits') return eventEditRepo.removeLocal(change.key);
+    if (entity === 'dayNotes') return dayNoteRepo.removeLocal(change.key);
+    if (entity === 'dayTasks') return dayTaskRepo.removeLocal(change.key);
+    return false;
   }
+  if (entity !== 'settings') tombstoneRepo.remove(entity as SyncEntity, change.key);
   if (entity === 'subjects') return subjectRepo.applyRemote(change.payload as Subject);
   if (entity === 'events') return eventRepo.applyRemote(change.payload as CalendarEvent);
   if (entity === 'todos') return todoRepo.applyRemote(change.payload as TodoTask);
@@ -206,138 +204,104 @@ function applyChange(change: ServerChange): boolean {
   return false;
 }
 
-/** Merge a full server snapshot (used on first sync when the account is not empty). */
-function applyState(state: ServerState): boolean {
-  // Never clobber records with unsynced local edits — they win the push below.
+/** Adopt the server snapshot while retaining edits made during the request. */
+function applyState(state: ServerState): void {
   const dirty = takeDirtySnapshot();
-  const dirtyIds = new Set<string>();
-  for (const list of [dirty.subjects, dirty.events, dirty.todos]) {
-    for (const id of list) dirtyIds.add(id);
+  function reconcile<T extends { id: string }>(remote: T[], local: T[], pending: string[]): T[] {
+    const ids = new Set(pending);
+    return [...remote.filter((record) => !ids.has(record.id)), ...local.filter((record) => ids.has(record.id))];
   }
-  // Note ids are dates, which cannot collide with the uuids above.
-  const dirtyNoteIds = new Set(dirty.dayNotes);
-  const dirtyTaskDays = new Set(dirty.dayTasks);
-  let changed = false;
-  for (const s of state.subjects) {
-    if (!dirtyIds.has(s.id)) changed = subjectRepo.applyRemote(s) || changed;
-  }
-  for (const e of state.events) {
-    if (!dirtyIds.has(e.id)) changed = eventRepo.applyRemote(e) || changed;
-  }
-  for (const t of state.todos) {
-    if (!dirtyIds.has(t.id)) changed = todoRepo.applyRemote(t) || changed;
-  }
-  for (const ed of state.eventEdits || []) {
-    if (!dirtyIds.has(ed.id)) changed = eventEditRepo.applyRemote(ed) || changed;
-  }
-  for (const n of state.dayNotes || []) {
-    if (!dirtyNoteIds.has(n.id)) changed = dayNoteRepo.applyRemote(n) || changed;
-  }
-  for (const l of state.dayTasks || []) {
-    if (!dirtyTaskDays.has(l.id)) changed = dayTaskRepo.applyRemote(l) || changed;
-  }
-  for (const tomb of state.tombstones) {
-    const entity = tomb.entity as SyncEntity;
-    if (entity !== 'subjects' && entity !== 'events' && entity !== 'todos') continue;
-    const removed =
-      entity === 'subjects' ? subjectRepo.removeLocal(tomb.key)
-      : entity === 'events' ? eventRepo.removeLocal(tomb.key)
-      : todoRepo.removeLocal(tomb.key);
-    changed = removed || changed;
-    if (!tombstoneRepo.has(entity, tomb.key)) {
-      tombstoneRepo.replaceAll([...tombstoneRepo.getAll(), { entity, key: tomb.key, updatedAt: Date.now() }]);
-    }
-  }
-  if (state.settings) {
-    if (!isSettingsDirty()) {
-      // Full-state adoption: take the server settings outright so a legacy
-      // or malformed local copy always heals on fresh login.
-      settingsRepo.replaceAll(state.settings.data, Number(state.settings.updatedAt) || 0);
-      changed = true;
-    }
-  }
-  // Whatever remote tombstones exist must also exist locally.
-  tombstoneRepo.replaceAll(
-    state.tombstones
-      .filter((t): t is { entity: SyncEntity; key: string } =>
-        t.entity === 'subjects' || t.entity === 'events' || t.entity === 'todos')
-      .map((t) => ({ entity: t.entity, key: t.key, updatedAt: Date.now() }))
-  );
-  return changed;
+
+  subjectRepo.replaceAll(reconcile(state.subjects, subjectRepo.getAll(), dirty.subjects));
+  eventRepo.replaceAll(reconcile(state.events, eventRepo.getAll(), dirty.events));
+  todoRepo.replaceAll(reconcile(state.todos, todoRepo.getAll(), dirty.todos));
+  eventEditRepo.replaceAll(reconcile(state.eventEdits ?? [], eventEditRepo.getAll(), dirty.eventEdits));
+  dayNoteRepo.replaceAll(reconcile(state.dayNotes ?? [], dayNoteRepo.getAll(), dirty.dayNotes));
+  dayTaskRepo.replaceAll(reconcile(state.dayTasks ?? [], dayTaskRepo.getAll(), dirty.dayTasks));
+  const pendingDeletes = tombstoneRepo.getAll().filter((t) => dirty[t.entity]?.includes(t.key));
+  tombstoneRepo.replaceAll([
+    ...state.tombstones.filter((t) => !state[t.entity]?.some((record) => record.id === t.key) && !dirty[t.entity]?.includes(t.key)),
+    ...pendingDeletes,
+  ]);
+  if (state.settings) settingsRepo.applyRemote(state.settings.data, state.settings.updatedAt);
+  setCursor(state.cursor);
+  migrateEventChecklists();
+  notifySync();
+  nativeDataChanged();
 }
 
-/**
- * First sync after login: adopt the server state, or import local data
- * into a fresh account (one-time migration of pre-account data).
- */
-export async function initialSync(): Promise<void> {
-  if (!getToken()) return;
-  const stateRes = await apiFetch('/api/state');
-  if (!stateRes.ok) throw new Error(`State fetch failed (${stateRes.status})`);
-  const state = (await stateRes.json()) as ServerState;
-
-  if (state.empty) {
-    if (hasLocalData()) {
-      const res = await apiFetch('/api/import', {
-        method: 'POST',
-        body: JSON.stringify(collectFullDirty()),
-      });
-      if (res.status === 409) {
-        // Raced with another device — fall through to a normal pull.
-      } else {
-        if (!res.ok) throw new Error(`Import failed (${res.status})`);
-        const data = await res.json();
-        setCursor(Number(data.cursor) || 0);
-        return;
-      }
-    } else {
-      setCursor(Number(state.cursor) || 0);
-      return;
-    }
-  }
-
-  const changed = applyState(state);
-  setCursor(Number(state.cursor) || 0);
-  if (changed) notifySync();
-  // Push anything local the server does not have yet (e.g. offline edits
-  // made before the first login).
-  await syncOnce();
+async function fetchState(): Promise<ServerState> {
+  const res = await apiFetch('/api/state', { cache: 'no-store' });
+  if (!res.ok) throw new Error(`State fetch failed (${res.status})`);
+  return res.json() as Promise<ServerState>;
 }
 
-/** In-flight cycle, shared by concurrent callers (timer + background sync). */
-let inFlight: Promise<boolean> | null = null;
-let rerun: Promise<boolean> | null = null;
+let syncQueue: Promise<unknown> = Promise.resolve();
 
-/** One push/pull cycle against the cursor. Returns true when anything changed locally. */
-export async function syncOnce(): Promise<boolean> {
-  if (!getToken()) return false;
-  // Two callers at once (the 15s session poll and the 90s background tick)
-  // would race on the cursor and on clearing the dirty set. Share one cycle.
-  if (inFlight) {
-    // The running cycle already took its snapshot of local changes, so a write
-    // made meanwhile (session start/stop) needs one more cycle right after it.
-    if (!rerun) {
-      rerun = inFlight
-        .catch(() => false)
-        .then(() => {
-          rerun = null;
-          return syncOnce();
+function enqueueSync<T>(run: (sessionIsCurrent: () => boolean) => Promise<T>): Promise<T | undefined> {
+  const token = getToken();
+  const sessionIsCurrent = () => token !== null && token === getToken();
+  const next = syncQueue.then(() => sessionIsCurrent() ? run(sessionIsCurrent) : undefined);
+  syncQueue = next.catch(() => undefined);
+  return next;
+}
+
+/** Recover local data by pushing pending edits and reading a fresh snapshot. */
+export function forceSync(): Promise<void> {
+  return enqueueSync(reconcileWithServer);
+}
+
+async function reconcileWithServer(sessionIsCurrent: () => boolean): Promise<void> {
+  await runCycle(sessionIsCurrent, true);
+  if (!sessionIsCurrent()) return;
+  const state = await fetchState();
+  if (sessionIsCurrent()) applyState(state);
+}
+
+/** Import pre-account data only on first sync with a fresh account. */
+export function initialSync(): Promise<void> {
+  return enqueueSync(async (sessionIsCurrent) => {
+    if (getCursor() === 0 && hasLocalData()) {
+      const state = await fetchState();
+      if (!sessionIsCurrent()) return;
+      if (state.empty && state.cursor === 0 && state.tombstones.length === 0) {
+        const res = await apiFetch('/api/import', {
+          method: 'POST',
+          body: JSON.stringify(collectFullDirty()),
         });
+        if (!res.ok && res.status !== 409) throw new Error(`Import failed (${res.status})`);
+      }
     }
-    return rerun;
-  }
-  inFlight = runCycle().finally(() => {
-    inFlight = null;
+    await reconcileWithServer(sessionIsCurrent);
   });
-  return inFlight;
 }
 
-async function runCycle(): Promise<boolean> {
+/** One push/pull cycle against the cursor. */
+let queuedDelta: Promise<boolean | undefined> | undefined;
+
+export function syncOnce(): Promise<boolean | undefined> {
+  if (!getToken()) return Promise.resolve(false);
+  if (!queuedDelta) {
+    const next = enqueueSync((sessionIsCurrent) => {
+      queuedDelta = undefined;
+      return runCycle(sessionIsCurrent);
+    });
+    const queued = next.finally(() => {
+      if (queuedDelta === queued) queuedDelta = undefined;
+    });
+    queuedDelta = queued;
+  }
+  return queuedDelta;
+}
+
+async function runCycle(sessionIsCurrent: () => boolean, snapshotFollows = false): Promise<boolean> {
+  if (!sessionIsCurrent()) return false;
   const settingsRev = getSettingsRevision();
   const { ids, dirty } = collectDirty();
   const hasDirty =
     dirty.subjects.length > 0 || dirty.events.length > 0 || dirty.todos.length > 0 ||
     dirty.eventEdits.length > 0 || dirty.dayNotes.length > 0 || dirty.dayTasks.length > 0 || dirty.tombstones.length > 0 || dirty.settings !== undefined;
+  if (snapshotFollows && !hasDirty) return false;
   let cursor = getCursor();
   let guard = 0;
   let changed = false;
@@ -350,23 +314,27 @@ async function runCycle(): Promise<boolean> {
     });
     if (!res.ok) throw new Error(`Sync failed (${res.status})`);
     const data = await res.json();
-    cursor = Number(data.cursor) || cursor;
-    setCursor(cursor);
+    if (!sessionIsCurrent()) return false;
+    if (snapshotFollows) break;
+    cursor = Number(data.cursor) || 0;
+    const pending = takeDirtySnapshot();
     for (const change of (data.changes || []) as ServerChange[]) {
+      const entity = change.entity as SyncEntity;
+      if (pending[entity]?.includes(change.key) &&
+          !isDirtySnapshotCurrent(ids, pending, entity, change.key)) continue;
       changed = applyChange(change) || changed;
     }
+    setCursor(cursor);
     guard++;
     if (!data.hasMore || guard > 10) break;
   }
-  // Tasks still sitting on events (older data or an older client) move to
-  // Todo once the pull is in; the next cycle pushes both.
-  changed = migrateEventChecklists() || changed;
-
   if (hasDirty) {
     clearDirtySnapshot(ids);
     if (dirty.settings !== undefined && settingsRev === getSettingsRevision()) clearSettingsDirty();
-    // Tombstones are resent every cycle; nothing to clear for them.
   }
+  if (snapshotFollows) return false;
+  // Migrations create new pending edits only after the pushed revisions are cleared.
+  changed = migrateEventChecklists() || changed;
   if (changed) notifySync();
   // The server now has every local edit: the Android app's widgets and alarms
   // can refetch.

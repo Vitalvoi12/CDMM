@@ -1,7 +1,6 @@
 import { assistantConfirmation, executeAssistantCommand, getAssistantHistory, interpretAssistantCommand } from './assistant.mjs';
 import { randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
-import geminiVoices from './gemini-voices.json' with { type: 'json' };
+import simbaVoices from './simba-voices.json' with { type: 'json' };
 import { focusCommand } from './focus.mjs';
 import {
   userHasData, getState, importSnapshot, applyChanges, getChanges, getCursor,
@@ -20,34 +19,30 @@ const registerLimiter = rateLimit({ windowMs: 3600_000, max: 20 });
 const assistantLimiter = rateLimit({ windowMs: 60_000, max: 10 });
 const transcriptionLimiter = rateLimit({ windowMs: 60_000, max: 10 });
 const speechLimiter = rateLimit({ windowMs: 60_000, max: 10 });
+const speechCache = new Map();
+const speechCacheTtl = 5 * 60_000;
 const pairLimiter = rateLimit({ windowMs: 60_000, max: 10 });
 
-async function synthesizeSpeech({ model, voice, input, responseFormat, signal }) {
+async function synthesizeSpeech(voice, input) {
   const audio = await fetch('https://openrouter.ai/api/v1/audio/speech', {
-    method: 'POST', signal,
+    method: 'POST', signal: AbortSignal.timeout(5500),
     headers: { Authorization: 'Bearer ' + process.env.OPENROUTER_API_KEY, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model, voice, input, response_format: responseFormat }),
+    body: JSON.stringify({
+      model: 'speechify/simba-3.5',
+      voice,
+      input,
+      response_format: 'mp3',
+      provider: { options: { speechify: { language: 'ru-RU' } } },
+    }),
   });
   const mediaType = audio.headers.get('content-type')?.split(';')[0];
-  if (!audio.ok || (responseFormat === 'wav' ? mediaType !== 'audio/wav' : !mediaType?.startsWith('audio/'))) {
+  if (!audio.ok || !['audio/mpeg', 'audio/mp3'].includes(mediaType)) {
     await audio.body?.cancel();
     throw new Error(`Speech provider returned HTTP ${audio.status} (${mediaType})`);
   }
-  const samples = Buffer.from(await audio.arrayBuffer());
-  if (!samples.length) throw new Error('Empty speech response');
-  if (responseFormat === 'mp3') return samples;
-
-  return new Promise((resolve, reject) => {
-    const encoder = execFile('ffmpeg', [
-      '-loglevel', 'error', '-f', 'wav', '-i', 'pipe:0',
-      '-c:a', 'libmp3lame', '-b:a', '64k', '-f', 'mp3', 'pipe:1',
-    ], { encoding: 'buffer', signal, maxBuffer: 4 * 1024 * 1024 }, (error, mp3) => {
-      if (error) reject(error);
-      else resolve(mp3);
-    });
-    encoder.stdin.on('error', reject);
-    encoder.stdin.end(samples);
-  });
+  const mp3 = Buffer.from(await audio.arrayBuffer());
+  if (!mp3.length) throw new Error('Empty speech response');
+  return mp3;
 }
 
 function sendJson(res, status, obj) {
@@ -199,13 +194,9 @@ export async function handleApi(db, req, res, pathname) {
     const out = getChanges(db, userId, cursor);
     if (forced.length > 0) {
       // Records where the sender lost LWW: converge the sender immediately.
-      const seen = new Set(out.changes.map((c) => `${c.entity}:${c.key}`));
-      for (const f of forced) {
-        if (!seen.has(`${f.entity}:${f.key}`)) {
-          out.changes.push(f);
-          seen.add(`${f.entity}:${f.key}`);
-        }
-      }
+      const forcedKeys = new Set(forced.map((change) => `${change.entity}:${change.key}`));
+      out.changes = out.changes.filter((change) => !forcedKeys.has(`${change.entity}:${change.key}`));
+      out.changes.push(...forced);
     }
     return sendJson(res, 200, out), true;
   }
@@ -263,9 +254,12 @@ export async function handleApi(db, req, res, pathname) {
       const row = typeof id === 'string' && db.prepare('SELECT result FROM assistant_requests WHERE user_id = ? AND id = ?').get(userId, id);
       if (!row) return sendJson(res, 404, { error: 'Ответ не найден' }), true;
       const reply = JSON.parse(row.result);
-      const parts = reply.list?.items?.length ? [
-        reply.list.title, ...reply.list.items.map(item => item.text),
-        ...(reply.list.remaining ? ['И ещё ' + reply.list.remaining] : []),
+      const items = reply.list?.items;
+      const shown = items?.slice(0, 3) ?? [];
+      const remaining = (items?.length ?? 0) - shown.length + (reply.list?.remaining ?? 0);
+      const parts = shown.length ? [
+        reply.list.title, ...shown.map(item => item.text),
+        ...(remaining ? ['Ещё ' + remaining + ' на экране'] : []),
       ] : [reply.message];
       const dateFormat = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
       const minuteForm = new Intl.PluralRules('ru');
@@ -278,15 +272,19 @@ export async function handleApi(db, req, res, pathname) {
         .replace(/(\d+) мин(?![а-яё])/giu, (_, n) => n + ' ' + ({ one: 'минута', few: 'минуты' }[minuteForm.select(+n)] ?? 'минут'));
       const settings = db.prepare('SELECT data FROM settings WHERE user_id = ?').get(userId);
       const selected = settings && JSON.parse(settings.data)?.assistantVoice;
-      const voice = geminiVoices.includes(selected) ? selected : process.env.CDMM_GEMINI_VOICE || 'Kore';
-      const input = narration.length > 2400
-        ? narration.slice(0, 2250).replace(/\s+\S*$/, '') + '. Продолжение на экране.' : narration;
-      const mp3 = await synthesizeSpeech({
-        model: 'google/gemini-3.8-flash-lite-tts',
-        voice, input, responseFormat: 'wav',
-        signal: AbortSignal.timeout(16000),
-      });
-      return sendJson(res, 200, { mp3: mp3.toString('base64') }), true;
+      const voice = simbaVoices.includes(selected) ? selected : 'alicia';
+      const input = narration.length > 300
+        ? narration.slice(0, 275).replace(/\s+\S*$/, '').trimEnd() + '. Продолжение на экране.' : narration;
+      const cacheKey = JSON.stringify([userId, voice, input]);
+      let cached = speechCache.get(cacheKey);
+      if (!cached || cached.expires <= Date.now()) {
+        const mp3 = await synthesizeSpeech(voice, input);
+        cached = { mp3: mp3.toString('base64'), expires: Date.now() + speechCacheTtl };
+        speechCache.delete(cacheKey);
+        speechCache.set(cacheKey, cached);
+        if (speechCache.size > 64) speechCache.delete(speechCache.keys().next().value);
+      }
+      return sendJson(res, 200, { mp3: cached.mp3 }), true;
     } catch {
       return sendJson(res, 503, { error: 'Озвучка временно недоступна' }), true;
     }
@@ -297,7 +295,11 @@ export async function handleApi(db, req, res, pathname) {
     try {
       const body = await readBody(req);
       if (pathname.endsWith('/preview')) {
-        return sendJson(res, 200, await interpretAssistantCommand(body)), true;
+        const zone = body?.timeZone;
+        const command = assistantConfirmation(body?.text) ?? await interpretAssistantCommand(body, {
+          history: typeof zone === 'string' ? getAssistantHistory(db, userId, zone) : [],
+        });
+        return sendJson(res, 200, command), true;
       }
       if (typeof body?.id !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(body.id)) {
         return sendJson(res, 400, { error: 'Expected a request UUID' }), true;
@@ -306,9 +308,29 @@ export async function handleApi(db, req, res, pathname) {
         return sendJson(res, 400, { error: 'Expected an IANA time zone' }), true;
       }
       const cached = db.prepare('SELECT 1 FROM assistant_requests WHERE user_id = ? AND id = ?').get(userId, body.id);
-      const command = cached ? null : assistantConfirmation(body.text) ?? await interpretAssistantCommand(body, {
+      let draft = null;
+      if (!cached && body.eventDraft !== undefined) {
+        const args = body.eventDraft;
+        const fields = new Set(['title', 'subject', 'start', 'end', 'repeat', 'until', 'kind', 'focus', 'notifyBefore']);
+        if (!args || typeof args !== 'object' || Array.isArray(args) ||
+            typeof args.title !== 'string' || !args.title.trim() ||
+            typeof args.start !== 'string' ||
+            Object.entries(args).some(([key, value]) => !fields.has(key) || typeof value !== 'string' || value.length > 400)) {
+          return sendJson(res, 400, { error: 'Некорректный черновик события' }), true;
+        }
+        if (!args.subject) {
+          const wanted = args.title.trim().toLocaleLowerCase('ru');
+          const subject = getState(db, userId).subjects.find(entry => entry.name.trim().toLocaleLowerCase('ru') === wanted);
+          if (subject) args.subject = subject.name;
+        }
+        draft = { action: 'create_event', args };
+      }
+      const command = cached ? null : draft ?? assistantConfirmation(body.text) ?? await interpretAssistantCommand(body, {
         history: typeof body.timeZone === 'string' ? getAssistantHistory(db, userId, body.timeZone) : [],
       });
+      if (!draft && !cached && body.requireEventDraft === true && command?.action === 'create_event') {
+        return sendJson(res, 200, command), true;
+      }
       const result = executeAssistantCommand(db, userId, command, body.timeZone ?? null, body.id, body.text ?? null);
       return sendJson(res, 200, result), true;
     } catch (e) {

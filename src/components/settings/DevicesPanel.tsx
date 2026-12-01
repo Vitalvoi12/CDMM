@@ -3,7 +3,7 @@ import type { DeviceSignalSettings, SignalDevice, SignalKind, SignalMode, Vibrat
 import { settingsRepo } from '../../services/repositories';
 import { subscribeSync, syncOnce } from '../../services/serverSync';
 import { apiFetch } from '../../services/auth';
-import geminiVoices from '../../../server/gemini-voices.json';
+import simbaVoices from '../../../server/simba-voices.json';
 import { DEFAULT_SIGNALS, SIGNAL_KINDS, SIGNAL_MODES, VIBRATION_PATTERNS } from '../../services/signals';
 
 const DEVICES: { id: SignalDevice; label: string }[] = [
@@ -16,7 +16,7 @@ const selectClass =
 
 function readVoice(): string {
   const voice = settingsRepo.get().assistantVoice;
-  return voice && geminiVoices.includes(voice) ? voice : '';
+  return voice && simbaVoices.includes(voice) ? voice : '';
 }
 
 function readSignals(): DeviceSignalSettings {
@@ -88,7 +88,7 @@ export function DevicesPanel({ mobile }: { mobile: boolean }) {
           void syncOnce().catch(() => { /* retried by background sync */ });
         }}>
           <option value="">По умолчанию</option>
-          {geminiVoices.map((name) => <option key={name} value={name}>{name}</option>)}
+          {simbaVoices.map((name) => <option key={name} value={name}>{name}</option>)}
         </select>
       </label>
       <div className={card} style={cardStyle}>

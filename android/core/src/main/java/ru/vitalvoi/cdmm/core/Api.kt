@@ -12,8 +12,18 @@ class UnauthorizedException : IOException("Signed out")
 /** The few CDMM endpoints the native apps use. Blocking: call off the main thread. */
 class Api(private val store: Store) {
 
-    fun assistant(text: String, id: String): String = request("POST", "/api/assistant/command",
-        JSONObject().put("text", text).put("id", id).put("timeZone", java.time.ZoneId.systemDefault().id))
+    private fun assistantBody(text: String) =
+        JSONObject().put("text", text).put("timeZone", java.time.ZoneId.systemDefault().id)
+
+    fun assistantPreview(text: String): JSONObject = JSONObject(
+        request("POST", "/api/assistant/preview", assistantBody(text))
+    )
+
+    fun assistant(text: String, id: String, eventDraft: JSONObject? = null): String {
+        val body = assistantBody(text).put("id", id).put("requireEventDraft", true)
+        if (eventDraft != null) body.put("eventDraft", eventDraft)
+        return request("POST", "/api/assistant/command", body)
+    }
 
     fun transcribe(pcm: ByteArray): String {
         val audio = android.util.Base64.encodeToString(pcm, android.util.Base64.NO_WRAP)
